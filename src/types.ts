@@ -92,9 +92,11 @@ export const PROVIDER_PRESETS = [
     defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
     models: [
       'deepseek-ai/deepseek-v4.1-flash',
-      'nvidia/deepseek-v4.1-flash',
-      'deepseek-ai/deepseek-v4-pro-0813',
-      'deepseek-ai/deepseek-v3.2',
+      'moonshotai/kimi-k3.1-pro',
+      'qwen/qwen4-35b-a3b',
+      'z-ai/glm-5.3-flash',
+      'nvidia/nemotron-3-ultra-550b-a55b',
+      'minimaxai/minimax-m3.1-flash',
     ],
   },
   {

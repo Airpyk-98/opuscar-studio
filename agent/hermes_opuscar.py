@@ -193,12 +193,20 @@ def call_openai_compatible(
         "Content-Type": "application/json",
     }
     models_to_try = [model_id]
-    # Automatic contingency if NVIDIA NIM aliases deepseek-ai/ <-> nvidia/
+    # Automatic contingency if NVIDIA NIM retired/renamed a DeepSeek slug
     if "integrate.api.nvidia.com" in url:
-        if model_id == "deepseek-ai/deepseek-v4.1-flash":
-            models_to_try.extend(["nvidia/deepseek-v4.1-flash", "deepseek-ai/deepseek-v3.2"])
-        elif model_id == "nvidia/deepseek-v4.1-flash":
-            models_to_try.extend(["deepseek-ai/deepseek-v4.1-flash", "deepseek-ai/deepseek-v3.2"])
+        nvidia_live_fallbacks = [
+            "nvidia/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-v4.1-flash",
+            "moonshotai/kimi-k3.1-pro",
+            "qwen/qwen4-35b-a3b",
+            "z-ai/glm-5.3-flash",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "minimaxai/minimax-m3.1-flash",
+        ]
+        for fb in nvidia_live_fallbacks:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
 
     last_err = None
     for candidate_model in models_to_try:
