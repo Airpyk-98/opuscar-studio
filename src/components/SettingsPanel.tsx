@@ -1,20 +1,24 @@
 import React, { useState } from 'react';
 import {
   Check,
-  CheckCircle2,
   KeyRound,
   Loader2,
   Save,
   ShieldCheck,
   Sparkles,
   Tag,
+  Trash2,
 } from 'lucide-react';
 import {
   getLowestPriceKieModel,
   getSortedKieModels,
   type KieModality,
 } from '../data/kieModels';
-import { PROVIDER_PRESETS, type UserStudioSettings } from '../types';
+import {
+  PROVIDER_PRESETS,
+  type SavedAccountCredentials,
+  type UserStudioSettings,
+} from '../types';
 
 interface Props {
   settings: UserStudioSettings;
@@ -25,6 +29,8 @@ interface Props {
   onChangeKieApiKey: (val: string) => void;
   githubToken: string;
   onChangeGithubToken: (val: string) => void;
+  savedCreds: SavedAccountCredentials;
+  onClearCredential: (which: 'apiKey' | 'kieApiKey' | 'githubToken') => Promise<void>;
   onSavePreferences: () => Promise<void>;
   onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
   onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; switchedModel?: boolean; message?: string; error?: string }>;
@@ -40,6 +46,8 @@ export const SettingsPanel: React.FC<Props> = ({
   onChangeKieApiKey,
   githubToken,
   onChangeGithubToken,
+  savedCreds,
+  onClearCredential,
   onSavePreferences,
   onVerifyKieKey,
   onVerifyLlmKey,
@@ -53,6 +61,9 @@ export const SettingsPanel: React.FC<Props> = ({
   const activePreset = PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0];
   const sortedKieModels = getSortedKieModels(settings.kieModality);
   const lowestModel = getLowestPriceKieModel(settings.kieModality);
+  const hasAnyLlmKey = Boolean(apiKey.trim() || savedCreds.hasApiKey);
+  const hasAnyKieKey = Boolean(kieApiKey.trim() || savedCreds.hasKieApiKey);
+  const hasAnyGhToken = Boolean(githubToken.trim() || savedCreds.hasGithubToken);
 
   const handleProviderChange = (name: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.name === name);
@@ -108,9 +119,6 @@ export const SettingsPanel: React.FC<Props> = ({
     try {
       const res = await onVerifyLlmKey();
       if (res.valid) {
-        if (res.switchedModel && res.workingModel) {
-          onChangeSettings({ ...settings, modelId: res.workingModel });
-        }
         setLlmStatus({ ok: true, text: res.message || 'API key verified!' });
       } else {
         setLlmStatus({ ok: false, text: res.error || 'Key verification failed.' });
@@ -124,14 +132,16 @@ export const SettingsPanel: React.FC<Props> = ({
 
   return (
     <div style={{ maxWidth: 820, margin: '0 auto' }}>
-      {/* AI Provider & DeepSeek V4.1 Config */}
+      {/* AI Provider & Model Config */}
       <div className="ios-card">
         <div className="card-eyebrow">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <KeyRound size={14} />
             AI Agent Provider (OpenAI-Compatible)
           </span>
-          <span style={{ color: 'var(--blue)' }}>Hermes Skill Agent</span>
+          <span style={{ color: hasAnyLlmKey ? 'var(--green)' : 'var(--blue)' }}>
+            {savedCreds.hasApiKey ? `Saved · ${savedCreds.apiKeyPreview}` : 'Hermes Skill Agent'}
+          </span>
         </div>
 
         <div className="field-stack" style={{ marginTop: 4 }}>
@@ -177,7 +187,7 @@ export const SettingsPanel: React.FC<Props> = ({
               type="text"
               value={settings.modelId}
               onChange={(e) => onChangeSettings({ ...settings, modelId: e.target.value })}
-              placeholder="qwen/qwen4-35b-a3b"
+              placeholder="nvidia/nemotron-3.5-lightning-30b-a3b"
             />
             {activePreset.models.length > 0 && (
               <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0 }}>
@@ -198,7 +208,11 @@ export const SettingsPanel: React.FC<Props> = ({
           <div className="field-group">
             <label className="field-label" htmlFor="llm-api-key">
               NVIDIA / OpenAI API Key
-              <span className="field-hint">Kept on this device only · purged after runner claim</span>
+              <span className="field-hint">
+                {savedCreds.hasApiKey
+                  ? `Encrypted & saved on account (${savedCreds.apiKeyPreview})`
+                  : 'Encrypted & saved to your account when you Verify or Save'}
+              </span>
             </label>
             <div style={{ display: 'flex', gap: 8 }}>
               <input
@@ -208,18 +222,33 @@ export const SettingsPanel: React.FC<Props> = ({
                 autoComplete="off"
                 value={apiKey}
                 onChange={(e) => onChangeApiKey(e.target.value)}
-                placeholder="nvapi-... or sk-..."
+                placeholder={
+                  savedCreds.hasApiKey
+                    ? `Saved (${savedCreds.apiKeyPreview}) — enter new key to replace`
+                    : 'nvapi-... or sk-...'
+                }
               />
               <button
                 type="button"
                 className="secondary-btn"
                 onClick={handleVerifyLlm}
-                disabled={!apiKey.trim() || llmChecking}
+                disabled={!hasAnyLlmKey || llmChecking}
                 style={{ flex: '0 0 auto' }}
               >
                 {llmChecking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
                 Verify
               </button>
+              {savedCreds.hasApiKey && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() => onClearCredential('apiKey')}
+                  title="Remove saved AI key from account"
+                  style={{ flex: '0 0 auto', color: 'var(--red)' }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
             </div>
             {llmStatus && (
               <div className={`alert-banner ${llmStatus.ok ? 'success' : 'error'}`} style={{ marginTop: 8, marginBottom: 0 }}>
@@ -237,8 +266,8 @@ export const SettingsPanel: React.FC<Props> = ({
             <Sparkles size={14} />
             Kie.ai Media Engine (kie.ai)
           </span>
-          <span style={{ color: kieApiKey ? 'var(--green)' : 'var(--ink-tertiary)' }}>
-            {kieApiKey ? 'Key Active' : 'Optional'}
+          <span style={{ color: hasAnyKieKey ? 'var(--green)' : 'var(--ink-tertiary)' }}>
+            {savedCreds.hasKieApiKey ? `Saved · ${savedCreds.kieApiKeyPreview}` : (kieApiKey ? 'Key Entered' : 'Optional')}
           </span>
         </div>
 
@@ -249,7 +278,11 @@ export const SettingsPanel: React.FC<Props> = ({
         <div className="field-group">
           <label className="field-label" htmlFor="kie-api-key">
             Kie.ai API Key
-            <span className="field-hint">Bearer key from kie.ai/api-key</span>
+            <span className="field-hint">
+              {savedCreds.hasKieApiKey
+                ? `Encrypted & saved on account (${savedCreds.kieApiKeyPreview})`
+                : 'Bearer key from kie.ai/api-key'}
+            </span>
           </label>
           <div style={{ display: 'flex', gap: 8 }}>
             <input
@@ -259,18 +292,33 @@ export const SettingsPanel: React.FC<Props> = ({
               autoComplete="off"
               value={kieApiKey}
               onChange={(e) => onChangeKieApiKey(e.target.value)}
-              placeholder="Paste your kie.ai API key..."
+              placeholder={
+                savedCreds.hasKieApiKey
+                  ? `Saved (${savedCreds.kieApiKeyPreview}) — enter new key to replace`
+                  : 'Paste your kie.ai API key...'
+              }
             />
             <button
               type="button"
               className="secondary-btn"
               onClick={handleVerifyKie}
-              disabled={!kieApiKey.trim() || kieChecking}
+              disabled={!hasAnyKieKey || kieChecking}
               style={{ flex: '0 0 auto' }}
             >
               {kieChecking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
               Verify
             </button>
+            {savedCreds.hasKieApiKey && (
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => onClearCredential('kieApiKey')}
+                title="Remove saved Kie.ai key from account"
+                style={{ flex: '0 0 auto', color: 'var(--red)' }}
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -280,7 +328,7 @@ export const SettingsPanel: React.FC<Props> = ({
           </div>
         )}
 
-        {kieApiKey.trim().length > 0 && (
+        {hasAnyKieKey && (
           <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--separator)' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
               <div>
@@ -358,22 +406,39 @@ export const SettingsPanel: React.FC<Props> = ({
       <div className="ios-card">
         <div className="card-eyebrow">
           <span>Runner Instant Trigger (Optional)</span>
-          <span style={{ color: githubToken ? 'var(--green)' : 'var(--ink-tertiary)' }}>
-            {githubToken ? 'Instant <2s Dispatch' : 'Auto Queue Pickup Active'}
+          <span style={{ color: hasAnyGhToken ? 'var(--green)' : 'var(--ink-tertiary)' }}>
+            {savedCreds.hasGithubToken ? `Saved · ${savedCreds.githubTokenPreview}` : (githubToken ? 'Instant <2s Dispatch' : 'Auto Queue Pickup Active')}
           </span>
         </div>
         <p style={{ margin: '0 0 12px', fontSize: 13.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
           Jobs automatically run via scheduled runner pickup without a token. Add a fine-grained GitHub token with <code>Actions: write</code> on <code>Airpyk-98/opuscar-studio</code> to trigger runs in under 2 seconds.
         </p>
-        <input
-          id="github-pat-input"
-          className="ios-input"
-          type="password"
-          autoComplete="off"
-          value={githubToken}
-          onChange={(e) => onChangeGithubToken(e.target.value)}
-          placeholder="Optional: ghp_... or github_pat_... (stored on this device only)"
-        />
+        <div style={{ display: 'flex', gap: 8 }}>
+          <input
+            id="github-pat-input"
+            className="ios-input"
+            type="password"
+            autoComplete="off"
+            value={githubToken}
+            onChange={(e) => onChangeGithubToken(e.target.value)}
+            placeholder={
+              savedCreds.hasGithubToken
+                ? `Saved (${savedCreds.githubTokenPreview}) — enter new token to replace`
+                : 'Optional: ghp_... or github_pat_...'
+            }
+          />
+          {savedCreds.hasGithubToken && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => onClearCredential('githubToken')}
+              title="Remove saved GitHub token from account"
+              style={{ flex: '0 0 auto', color: 'var(--red)' }}
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
+        </div>
       </div>
 
       <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
@@ -385,9 +450,10 @@ export const SettingsPanel: React.FC<Props> = ({
           disabled={savingPrefs}
         >
           {savingPrefs ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
-          Save Studio Preferences
+          Save Credentials & Preferences
         </button>
       </div>
     </div>
   );
 };
+

@@ -164,9 +164,128 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// Verify Kie.ai API key & credits (key is never stored)
+// --- Encrypted Account Credentials Vault (server-only /userCredentials/{uid}) ---
+
+function deriveVaultKey(uid) {
+  return crypto.scryptSync(
+    `${firebaseConfig.projectId}:${firebaseConfig.projectNumber}:${uid}`,
+    'opuscar-vault-v1',
+    32
+  );
+}
+
+function encryptSecret(plain, uid) {
+  if (!plain) return '';
+  const key = deriveVaultKey(uid);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64')}.${tag.toString('base64')}.${enc.toString('base64')}`;
+}
+
+function decryptSecret(blob, uid) {
+  if (!blob || typeof blob !== 'string') return '';
+  try {
+    const [ivB64, tagB64, dataB64] = blob.split('.');
+    if (!ivB64 || !tagB64 || !dataB64) return '';
+    const key = deriveVaultKey(uid);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+    const dec = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]);
+    return dec.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function maskSecret(plain) {
+  if (!plain) return '';
+  if (plain.length <= 8) return '••••••••';
+  return `${plain.slice(0, 6)}••••${plain.slice(-4)}`;
+}
+
+function cleanKeyInput(val) {
+  let s = String(val || '').trim().replace(/^["']|["']$/g, '');
+  if (s.toLowerCase().startsWith('bearer ')) s = s.slice(7).trim();
+  return s.replace(/\s+/g, '').slice(0, 512);
+}
+
+async function loadAccountCredentials(uid) {
+  const snap = await adminDb.collection('userCredentials').doc(uid).get();
+  if (!snap.exists) {
+    return { apiKey: '', kieApiKey: '', githubToken: '', updatedAt: '' };
+  }
+  const d = snap.data() || {};
+  return {
+    apiKey: decryptSecret(d.apiKeyEnc, uid),
+    kieApiKey: decryptSecret(d.kieApiKeyEnc, uid),
+    githubToken: decryptSecret(d.githubTokenEnc, uid),
+    updatedAt: d.updatedAt || '',
+  };
+}
+
+function buildCredSummary(creds) {
+  return {
+    hasApiKey: Boolean(creds.apiKey),
+    apiKeyPreview: maskSecret(creds.apiKey),
+    hasKieApiKey: Boolean(creds.kieApiKey),
+    kieApiKeyPreview: maskSecret(creds.kieApiKey),
+    hasGithubToken: Boolean(creds.githubToken),
+    githubTokenPreview: maskSecret(creds.githubToken),
+    updatedAt: creds.updatedAt || '',
+  };
+}
+
+async function saveAccountCredentials(uid, updates) {
+  const existing = await loadAccountCredentials(uid);
+  const next = {
+    apiKey: updates.clearApiKey ? '' : (updates.apiKey ? cleanKeyInput(updates.apiKey) : existing.apiKey),
+    kieApiKey: updates.clearKieApiKey ? '' : (updates.kieApiKey ? cleanKeyInput(updates.kieApiKey) : existing.kieApiKey),
+    githubToken: updates.clearGithubToken ? '' : (updates.githubToken ? cleanKeyInput(updates.githubToken) : existing.githubToken),
+    updatedAt: nowIso(),
+  };
+  await adminDb.collection('userCredentials').doc(uid).set({
+    ownerId: uid,
+    apiKeyEnc: encryptSecret(next.apiKey, uid),
+    kieApiKeyEnc: encryptSecret(next.kieApiKey, uid),
+    githubTokenEnc: encryptSecret(next.githubToken, uid),
+    updatedAt: next.updatedAt,
+  });
+  return next;
+}
+
+app.get('/api/account/credentials', verifyUser, async (req, res) => {
+  try {
+    const creds = await loadAccountCredentials(req.user.uid);
+    return res.json(buildCredSummary(creds));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/account/credentials', verifyUser, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const saved = await saveAccountCredentials(req.user.uid, {
+      apiKey: body.apiKey,
+      kieApiKey: body.kieApiKey,
+      githubToken: body.githubToken,
+      clearApiKey: Boolean(body.clearApiKey),
+      clearKieApiKey: Boolean(body.clearKieApiKey),
+      clearGithubToken: Boolean(body.clearGithubToken),
+    });
+    return res.json({ saved: true, ...buildCredSummary(saved) });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Verify Kie.ai API key & credits (also saves verified key to account)
 app.post('/api/kie/check', verifyUser, async (req, res) => {
-  const kieApiKey = typeof req.body?.kieApiKey === 'string' ? req.body.kieApiKey.trim() : '';
+  const saved = await loadAccountCredentials(req.user.uid);
+  const rawInput = cleanKeyInput(req.body?.kieApiKey);
+  const kieApiKey = rawInput || saved.kieApiKey;
   if (!kieApiKey || kieApiKey.length < 8) {
     return res.status(400).json({ valid: false, error: 'Please enter a valid Kie.ai API key.' });
   }
@@ -182,37 +301,42 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
     } catch {
       parsed = null;
     }
+    if (resp.status === 401 || resp.status === 403 || parsed?.code === 401) {
+      return res.status(400).json({ valid: false, error: 'Kie.ai rejected this API key (401 Unauthorized).' });
+    }
+    const updated = rawInput ? await saveAccountCredentials(req.user.uid, { kieApiKey: rawInput }) : saved;
     if (resp.ok && parsed && (parsed.code === 200 || parsed.data !== undefined)) {
       return res.json({
         valid: true,
         credits: parsed.data ?? null,
-        message: 'Kie.ai API key verified.',
+        credentials: buildCredSummary(updated),
+        message: 'Kie.ai API key verified & saved to your account.',
       });
     }
-    if (resp.status === 401 || resp.status === 403 || parsed?.code === 401) {
-      return res.status(400).json({ valid: false, error: 'Kie.ai rejected this API key (401 Unauthorized).' });
-    }
     return res.json({
       valid: true,
       credits: null,
-      message: 'Kie.ai key saved for this session (live balance check unavailable).',
+      credentials: buildCredSummary(updated),
+      message: 'Kie.ai key saved to your account (live balance check unavailable).',
     });
   } catch (err) {
+    const updated = rawInput ? await saveAccountCredentials(req.user.uid, { kieApiKey: rawInput }) : saved;
     return res.json({
       valid: true,
       credits: null,
-      message: 'Kie.ai key saved for this session.',
+      credentials: buildCredSummary(updated),
+      message: 'Kie.ai key saved to your account.',
     });
   }
 });
 
-// Verify NVIDIA NIM / OpenAI-compatible API key & model live (key is never stored)
+// Verify NVIDIA NIM / OpenAI-compatible API key & model live (also saves verified key to account)
 app.post('/api/llm/check', verifyUser, async (req, res) => {
+  const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
   const modelId = String(req.body?.modelId || 'z-ai/glm-5.3-flash').trim();
-  let apiKey = String(req.body?.apiKey || '').trim().replace(/^["']|["']$/g, '');
-  if (apiKey.toLowerCase().startsWith('bearer ')) apiKey = apiKey.slice(7).trim();
-  apiKey = apiKey.replace(/\s+/g, '');
+  const rawInput = cleanKeyInput(req.body?.apiKey);
+  const apiKey = rawInput || saved.apiKey;
 
   if (!apiKey || apiKey.length < 8) {
     return res.status(400).json({ valid: false, error: 'Please enter an API key first.' });
@@ -237,15 +361,17 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
       body: JSON.stringify({
         model: modelId,
         messages: [{ role: 'user', content: 'Say OK' }],
-        max_tokens: 5,
+        max_tokens: 16,
       }),
     });
     const text = await resp.text();
     if (resp.ok) {
+      const updated = rawInput ? await saveAccountCredentials(req.user.uid, { apiKey: rawInput }) : saved;
       return res.json({
         valid: true,
         workingModel: modelId,
-        message: `Connected! Model "${modelId}" responded cleanly.`,
+        credentials: buildCredSummary(updated),
+        message: `Connected! Model "${modelId}" responded cleanly and your key is saved to your account.`,
       });
     }
     return res.status(400).json({
@@ -291,13 +417,32 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
     const voiceMode = ['auto', 'silent'].includes(body.voiceMode) ? body.voiceMode : 'auto';
     const providerName = String(body.providerName || 'NVIDIA NIM').trim().slice(0, 64);
     const baseUrl = String(body.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().slice(0, 256);
-    const modelId = String(body.modelId || 'deepseek-ai/deepseek-v4.1-flash').trim().slice(0, 140);
-    const apiKey = String(body.apiKey || '').trim().slice(0, 512);
-    const kieEnabled = Boolean(body.kieEnabled);
-    const kieApiKey = String(body.kieApiKey || '').trim().slice(0, 512);
+    const modelId = String(body.modelId || 'z-ai/glm-5.3-flash').trim().slice(0, 140);
+
+    // Load saved account credentials & auto-save any newly provided keys
+    const rawApiKey = cleanKeyInput(body.apiKey);
+    const rawKieApiKey = cleanKeyInput(body.kieApiKey);
+    const rawGithubToken = cleanKeyInput(body.githubToken);
+    const accountCreds = (rawApiKey || rawKieApiKey || rawGithubToken)
+      ? await saveAccountCredentials(req.user.uid, {
+          apiKey: rawApiKey || undefined,
+          kieApiKey: rawKieApiKey || undefined,
+          githubToken: rawGithubToken || undefined,
+        })
+      : await loadAccountCredentials(req.user.uid);
+
+    const apiKey = rawApiKey || accountCreds.apiKey;
+    const kieApiKey = rawKieApiKey || accountCreds.kieApiKey;
+    const githubToken = rawGithubToken || accountCreds.githubToken;
+    const kieEnabled = Boolean(body.kieEnabled && kieApiKey);
     const kieModelId = String(body.kieModelId || '').trim().slice(0, 140);
     const kieModelPrice = String(body.kieModelPrice || '').trim().slice(0, 64);
-    const githubToken = String(body.githubToken || '').trim().slice(0, 512);
+
+    if (mode !== 'title_and_script' && !apiKey) {
+      return res.status(400).json({
+        error: 'AI Full Auto and Title Only require an AI API key. Add and save your key under API & Keys first.',
+      });
+    }
 
     const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const ts = nowIso();

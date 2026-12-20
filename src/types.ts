@@ -85,6 +85,16 @@ export interface UserStudioSettings {
   updatedAt?: string;
 }
 
+export interface SavedAccountCredentials {
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  hasKieApiKey: boolean;
+  kieApiKeyPreview: string;
+  hasGithubToken: boolean;
+  githubTokenPreview: string;
+  updatedAt?: string;
+}
+
 export const PROVIDER_PRESETS = [
   {
     name: 'NVIDIA NIM',
@@ -92,9 +102,10 @@ export const PROVIDER_PRESETS = [
     defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
     models: [
       'deepseek-ai/deepseek-v4.1-flash',
-      'moonshotai/kimi-k3.1-pro',
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
       'qwen/qwen4-35b-a3b',
       'z-ai/glm-5.3-flash',
+      'moonshotai/kimi-k3.1-pro',
       'nvidia/nemotron-3-ultra-550b-a55b',
       'minimaxai/minimax-m3.1-flash',
     ],

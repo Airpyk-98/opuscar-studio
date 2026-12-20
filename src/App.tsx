@@ -40,6 +40,7 @@ import { AccountLibrarySheet } from './components/AccountLibrarySheet';
 import type {
   AspectRatio,
   CreationMode,
+  SavedAccountCredentials,
   UserStudioSettings,
   VideoJob,
   VideoQuality,
@@ -47,6 +48,15 @@ import type {
 } from './types';
 
 type TabKey = 'studio' | 'productions' | 'settings';
+
+const EMPTY_SAVED_CREDS: SavedAccountCredentials = {
+  hasApiKey: false,
+  apiKeyPreview: '',
+  hasKieApiKey: false,
+  kieApiKeyPreview: '',
+  hasGithubToken: false,
+  githubTokenPreview: '',
+};
 
 const DEFAULT_SETTINGS: UserStudioSettings = {
   providerName: 'NVIDIA NIM',
@@ -99,11 +109,12 @@ export function App() {
   const [quality, setQuality] = useState<VideoQuality>('1080p24');
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('auto');
 
-  // Settings & On-Device Keys (stay strictly on this device, never saved in Firestore)
+  // Settings & Account-Saved Credentials
   const [settings, setSettings] = useState<UserStudioSettings>(DEFAULT_SETTINGS);
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('opuscar_llm_key') || '');
-  const [kieApiKey, setKieApiKey] = useState(() => localStorage.getItem('opuscar_kie_key') || '');
-  const [githubToken, setGithubToken] = useState(() => localStorage.getItem('opuscar_gh_key') || '');
+  const [apiKey, setApiKey] = useState('');
+  const [kieApiKey, setKieApiKey] = useState('');
+  const [githubToken, setGithubToken] = useState('');
+  const [savedCreds, setSavedCreds] = useState<SavedAccountCredentials>(EMPTY_SAVED_CREDS);
   const [savingPrefs, setSavingPrefs] = useState(false);
 
   // Realtime Jobs from Firestore
@@ -116,19 +127,7 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  useEffect(() => {
-    localStorage.setItem('opuscar_llm_key', apiKey);
-  }, [apiKey]);
-
-  useEffect(() => {
-    localStorage.setItem('opuscar_kie_key', kieApiKey);
-  }, [kieApiKey]);
-
-  useEffect(() => {
-    localStorage.setItem('opuscar_gh_key', githubToken);
-  }, [githubToken]);
-
-  // Auth & Scoped Firestore Listeners
+  // Auth, Scoped Firestore Listeners & Encrypted Account Credentials Sync
   useEffect(() => {
     let unsubJobs: Unsubscribe | null = null;
     let unsubSettings: Unsubscribe | null = null;
@@ -142,8 +141,25 @@ export function App() {
 
       if (!currentUser) {
         setJobs([]);
+        setSavedCreds(EMPTY_SAVED_CREDS);
         return;
       }
+
+      // Fetch masked status of credentials saved on this account
+      currentUser
+        .getIdToken()
+        .then((tok) =>
+          fetch('/api/account/credentials', {
+            headers: { Authorization: `Bearer ${tok}` },
+          })
+        )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data.hasApiKey === 'boolean') {
+            setSavedCreds(data);
+          }
+        })
+        .catch(() => {});
 
       const jobsQuery = query(
         collection(db, 'jobs'),
@@ -216,11 +232,14 @@ export function App() {
     [jobs]
   );
 
+  const hasAnyApiKey = Boolean(apiKey.trim() || savedCreds.hasApiKey);
+  const hasAnyKieKey = Boolean(kieApiKey.trim() || savedCreds.hasKieApiKey);
+
   const activeKieModel = useMemo(() => {
-    if (!kieApiKey.trim()) return null;
+    if (!hasAnyKieKey) return null;
     if (settings.kieAutoLowestPrice) return getLowestPriceKieModel(settings.kieModality);
     return KIE_MODELS.find((m) => m.id === settings.kieSelectedModel) || getLowestPriceKieModel(settings.kieModality);
-  }, [kieApiKey, settings.kieAutoLowestPrice, settings.kieModality, settings.kieSelectedModel]);
+  }, [hasAnyKieKey, settings.kieAutoLowestPrice, settings.kieModality, settings.kieSelectedModel]);
 
   const ensureSignedIn = async (): Promise<User | null> => {
     if (auth.currentUser) return auth.currentUser;
@@ -246,10 +265,10 @@ export function App() {
 
   const handleRunProduction = async () => {
     setBanner(null);
-    if (mode !== 'title_and_script' && !apiKey.trim()) {
+    if (mode !== 'title_and_script' && !hasAnyApiKey) {
       setBanner({
         type: 'error',
-        text: 'AI Full Auto and Title Only require an AI API key. Add and verify your key under API & Keys first.',
+        text: 'AI Full Auto and Title Only require an AI API key. Add and save your key under API & Keys first.',
       });
       setTab('settings');
       return;
@@ -291,7 +310,7 @@ export function App() {
           baseUrl: settings.baseUrl,
           modelId: settings.modelId,
           apiKey: apiKey.trim(),
-          kieEnabled: Boolean(kieApiKey.trim() && activeKieModel),
+          kieEnabled: Boolean(hasAnyKieKey && activeKieModel),
           kieApiKey: kieApiKey.trim(),
           kieModelId: activeKieModel?.id || '',
           kieModelPrice: activeKieModel?.priceLabel || '',
@@ -301,6 +320,16 @@ export function App() {
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || 'Failed to launch production job.');
+      }
+      // Refresh saved credentials summary if any keys were newly entered
+      if (apiKey.trim() || kieApiKey.trim() || githubToken.trim()) {
+        fetch('/api/account/credentials', { headers: { Authorization: `Bearer ${idToken}` } })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((c) => c && setSavedCreds(c))
+          .catch(() => {});
+        setApiKey('');
+        setKieApiKey('');
+        setGithubToken('');
       }
       setSelectedJobId(data.jobId);
       setTab('productions');
@@ -342,11 +371,63 @@ export function App() {
     };
     try {
       await setDoc(doc(db, 'userSettings', signedInUser.uid), payload, { merge: true });
-      setBanner({ type: 'success', text: 'Studio preferences saved to your account.' });
+      const idToken = await signedInUser.getIdToken();
+      if (apiKey.trim() || kieApiKey.trim() || githubToken.trim()) {
+        const credRes = await fetch('/api/account/credentials', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            apiKey: apiKey.trim() || undefined,
+            kieApiKey: kieApiKey.trim() || undefined,
+            githubToken: githubToken.trim() || undefined,
+          }),
+        });
+        const credData = await credRes.json();
+        if (!credRes.ok) {
+          throw new Error(credData.error || 'Failed to save encrypted credentials.');
+        }
+        setSavedCreds(credData);
+        setApiKey('');
+        setKieApiKey('');
+        setGithubToken('');
+      }
+      setBanner({ type: 'success', text: 'Credentials & studio preferences saved to your account.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `userSettings/${signedInUser.uid}`);
+      if (err instanceof Error && err.message.includes('permission')) {
+        handleFirestoreError(err, OperationType.WRITE, `userSettings/${signedInUser.uid}`);
+      }
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save preferences.' });
     } finally {
       setSavingPrefs(false);
+    }
+  };
+
+  const handleClearCredential = async (which: 'apiKey' | 'kieApiKey' | 'githubToken') => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return;
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/account/credentials', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clearApiKey: which === 'apiKey',
+        clearKieApiKey: which === 'kieApiKey',
+        clearGithubToken: which === 'githubToken',
+      }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setSavedCreds(data);
+      if (which === 'apiKey') setApiKey('');
+      if (which === 'kieApiKey') setKieApiKey('');
+      if (which === 'githubToken') setGithubToken('');
+      setBanner({ type: 'info', text: 'Removed saved credential from your account.' });
     }
   };
 
@@ -362,7 +443,12 @@ export function App() {
       },
       body: JSON.stringify({ kieApiKey: kieApiKey.trim() }),
     });
-    return await res.json();
+    const data = await res.json();
+    if (data.credentials) {
+      setSavedCreds(data.credentials);
+      setKieApiKey('');
+    }
+    return data;
   };
 
   const handleVerifyLlmKey = async () => {
@@ -381,7 +467,12 @@ export function App() {
         apiKey: apiKey.trim(),
       }),
     });
-    return await res.json();
+    const data = await res.json();
+    if (data.credentials) {
+      setSavedCreds(data.credentials);
+      setApiKey('');
+    }
+    return data;
   };
 
   const handleSyncJob = async (jobId: string) => {
@@ -858,8 +949,10 @@ export function App() {
                   </div>
                   <div className="engine-row">
                     <span>AI API Key</span>
-                    <strong style={{ color: apiKey ? 'var(--green)' : 'var(--orange)' }}>
-                      {apiKey ? 'Ready (Session)' : 'Not set (Studio Fallback)'}
+                    <strong style={{ color: hasAnyApiKey ? 'var(--green)' : 'var(--orange)' }}>
+                      {savedCreds.hasApiKey
+                        ? `Saved (${savedCreds.apiKeyPreview})`
+                        : (apiKey.trim() ? 'Entered (Will Save)' : 'Not set')}
                     </strong>
                   </div>
                   <div className="engine-row">
@@ -907,6 +1000,8 @@ export function App() {
             onChangeKieApiKey={setKieApiKey}
             githubToken={githubToken}
             onChangeGithubToken={setGithubToken}
+            savedCreds={savedCreds}
+            onClearCredential={handleClearCredential}
             onSavePreferences={handleSavePreferences}
             onVerifyKieKey={handleVerifyKieKey}
             onVerifyLlmKey={handleVerifyLlmKey}

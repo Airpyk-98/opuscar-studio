@@ -301,6 +301,22 @@
         }
       },
       "required": ["jobId", "ownerId", "claimed", "createdAt"]
+    },
+    "UserCredentials": {
+      "title": "Encrypted User API Credentials",
+      "description": "Server-only AES-256-GCM encrypted API keys (NVIDIA/OpenAI, Kie.ai, GitHub) bound to a Firebase Auth UID. Zero client Firestore access; accessed only via verified Firebase ID token backend routes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 48
+        }
+      },
+      "required": ["ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -315,6 +331,10 @@
     "/jobSecrets/{jobId}": {
       "schema": "JobSecret",
       "description": "Server-only transient claim payload for GitHub Actions OIDC handoff (no client access)"
+    },
+    "/userCredentials/{userId}": {
+      "schema": "UserCredentials",
+      "description": "Server-only encrypted account credentials (no direct client access)"
     }
   }
 }

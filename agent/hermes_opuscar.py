@@ -209,7 +209,7 @@ def call_openai_compatible(
     headers = {
         "Authorization": f"Bearer {clean_key}",
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "text/event-stream, application/json",
         "User-Agent": "OpuscarStudio/1.0",
     }
 
@@ -224,22 +224,75 @@ def call_openai_compatible(
                     "messages": messages,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    "stream": True,
                 },
-                timeout=120,
+                stream=True,
+                timeout=(30, 240),
             )
-            body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
             if r.status_code in (400, 401, 403, 404, 422):
+                body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
                 raise RuntimeError(f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}")
             if r.status_code in (429, 500, 502, 503, 504):
+                body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
                 last_err = f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}"
                 time.sleep(3 * (attempt + 1))
                 continue
             r.raise_for_status()
-            data = r.json()
-            content = data["choices"][0]["message"]["content"]
-            if content:
-                return content.strip()
-            raise RuntimeError(f"Model '{model_id}' returned an empty response.")
+
+            ctype = (r.headers.get("content-type") or "").lower()
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            finish_reason = ""
+
+            if "text/event-stream" in ctype:
+                for raw_line in r.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload_str)
+                    except Exception:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta") or {}
+                    if delta.get("content"):
+                        content_parts.append(str(delta["content"]))
+                    if delta.get("reasoning_content"):
+                        reasoning_parts.append(str(delta["reasoning_content"]))
+            else:
+                data = r.json()
+                c0 = (data.get("choices") or [{}])[0]
+                finish_reason = str(c0.get("finish_reason") or "")
+                msg = c0.get("message") or {}
+                if msg.get("content"):
+                    content_parts.append(str(msg["content"]))
+                if msg.get("reasoning_content"):
+                    reasoning_parts.append(str(msg["reasoning_content"]))
+
+            content_text = "".join(content_parts).strip()
+            reasoning_text = "".join(reasoning_parts).strip()
+
+            if content_text:
+                return content_text
+            if reasoning_text:
+                # Some NVIDIA NIM reasoning models emit final JSON/HTML inside reasoning_content when content is null
+                if ("{" in reasoning_text and "}" in reasoning_text) or "<html" in reasoning_text.lower() or "<canvas" in reasoning_text.lower():
+                    return reasoning_text
+            raise RuntimeError(
+                f"Model '{model_id}' returned empty content (finish_reason={finish_reason or 'unknown'}, "
+                f"reasoning_chars={len(reasoning_text)}, max_tokens={max_tokens}). "
+                "Try a faster non-reasoning model or increase token budget."
+            )
         except RuntimeError:
             raise
         except Exception as exc:
@@ -502,7 +555,7 @@ def main():
                 base_url=base_url,
                 api_key=api_key,
                 model_id=model_id,
-                max_tokens=1600,
+                max_tokens=8192,
                 temperature=0.6,
                 messages=[
                     {
@@ -603,7 +656,7 @@ def main():
                 base_url=base_url,
                 api_key=api_key,
                 model_id=model_id,
-                max_tokens=7500,
+                max_tokens=16384,
                 temperature=0.35,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -655,7 +708,7 @@ def main():
                     base_url=base_url,
                     api_key=api_key,
                     model_id=model_id,
-                    max_tokens=7500,
+                    max_tokens=16384,
                     temperature=0.2,
                     messages=[
                         {"role": "system", "content": "Fix the JavaScript/HTML error in this Lemo-Opuscar index.html and return ONLY the complete fixed HTML in a ```html ... ``` block."},

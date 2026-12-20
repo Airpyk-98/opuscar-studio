@@ -17,11 +17,13 @@ rules_version = '2';
 //   defaultStyleSlug: string (optional, size <= 64),
 //   updatedAt: string (required, size <= 48).
 // - Collection jobSecrets (ID: {jobId}) -> server-only transient OIDC claim store; zero client access.
+// - Collection userCredentials (ID: {userId}) -> server-only encrypted API keys per account; zero client access.
 //
 // Access Matrix:
 // - /jobs/{jobId}: get/list -> owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (denied to clients).
 // - /userSettings/{userId}: get/delete -> owner only (isOwner(userId)); list -> denied; create/update -> owner only with strict isValidUserSettings(data) & immutable ownerId.
 // - /jobSecrets/{jobId}: all operations -> server only (denied to clients).
+// - /userCredentials/{userId}: all operations -> server only (denied to clients).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -89,6 +91,10 @@ service cloud.firestore {
     }
 
     match /jobSecrets/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /userCredentials/{userId} {
       allow read, write: if false;
     }
 
