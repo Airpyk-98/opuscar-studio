@@ -1196,11 +1196,33 @@ button, input, textarea, select {
 
 @media (max-width: 640px) {
   .ios-header-inner {
-    padding: 10px 14px;
-    gap: 10px;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .brand-lockup {
+    gap: 8px;
+    min-width: 0;
+  }
+  .brand-icon {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-size: 15px;
+    white-space: nowrap;
   }
   .brand-sub {
     display: none;
+  }
+  .signin-pill {
+    font-size: 12px;
+    padding: 7px 11px;
+    white-space: nowrap;
+  }
+  .icon-circle-btn {
+    width: 32px;
+    height: 32px;
   }
   .main-container {
     padding: 16px 14px 36px;
@@ -1218,11 +1240,24 @@ button, input, textarea, select {
     padding: 16px 14px;
     border-radius: 20px;
   }
+  .segmented {
+    grid-auto-columns: minmax(0, 1fr);
+    width: 100%;
+    overflow: hidden;
+  }
   .seg-btn {
-    padding: 8px 6px;
-    font-size: 12px;
-    gap: 4px;
+    padding: 8px 4px;
+    font-size: 11px;
+    gap: 3px;
+    min-width: 0;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .seg-btn svg {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
   }
   .styles-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
