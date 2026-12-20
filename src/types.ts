@@ -1,0 +1,124 @@
+export type CreationMode = 'ai_auto' | 'title_only' | 'title_and_script';
+export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
+export type VideoQuality = '720p24' | '1080p24' | '1080p30' | '1080p60';
+export type VoiceMode = 'auto' | 'silent';
+
+export interface PlanStep {
+  id: string;
+  label: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+  detail?: string;
+  updatedAt?: string;
+}
+
+export interface JobLogEntry {
+  ts: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  stage: string;
+  message: string;
+}
+
+export interface VideoJob {
+  id: string;
+  ownerId: string;
+  ownerEmail?: string;
+  ownerName?: string;
+  mode: CreationMode;
+  inputTitle?: string;
+  inputScript?: string;
+  inputPrompt?: string;
+  resolvedTitle?: string;
+  resolvedScript?: string;
+  styleSlug: string;
+  styleName: string;
+  styleCategory?: string;
+  aspectRatio: AspectRatio;
+  durationSec: number;
+  quality: VideoQuality;
+  voiceMode: VoiceMode;
+  providerName: string;
+  modelId: string;
+  kieEnabled?: boolean;
+  kieModelId?: string;
+  kieModelPrice?: string;
+  status:
+    | 'queued'
+    | 'dispatched'
+    | 'initializing'
+    | 'planning'
+    | 'building'
+    | 'rendering'
+    | 'uploading'
+    | 'completed'
+    | 'failed';
+  progress: number;
+  currentStage: string;
+  planSteps?: PlanStep[];
+  recentLogs?: JobLogEntry[];
+  githubRunId?: string;
+  githubRunUrl?: string;
+  dispatchMode?: 'instant' | 'queue';
+  videoUrl?: string;
+  downloadUrl?: string;
+  posterUrl?: string;
+  hfRepo?: string;
+  hfPath?: string;
+  fileSizeBytes?: number;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface UserStudioSettings {
+  ownerId?: string;
+  providerName: string;
+  baseUrl: string;
+  modelId: string;
+  kieSelectedModel: string;
+  kieAutoLowestPrice: boolean;
+  kieModality: 'image' | 'video' | 'audio' | 'all';
+  defaultAspectRatio: AspectRatio;
+  defaultDurationSec: number;
+  defaultQuality: VideoQuality;
+  defaultStyleSlug: string;
+  updatedAt?: string;
+}
+
+export const PROVIDER_PRESETS = [
+  {
+    name: 'NVIDIA NIM',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
+    models: [
+      'deepseek-ai/deepseek-v4.1-flash',
+      'nvidia/deepseek-v4.1-flash',
+      'deepseek-ai/deepseek-v4-pro-0813',
+      'deepseek-ai/deepseek-v3.2',
+    ],
+  },
+  {
+    name: 'DeepSeek Direct',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-flash',
+    models: ['deepseek-flash', 'deepseek-v4-pro'],
+  },
+  {
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4.1',
+    models: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini'],
+  },
+  {
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'deepseek/deepseek-v4.1-flash',
+    models: ['deepseek/deepseek-v4.1-flash', 'openai/gpt-4.1'],
+  },
+  {
+    name: 'Custom OpenAI-Compatible',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
+    models: [],
+  },
+];

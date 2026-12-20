@@ -1,0 +1,160 @@
+name: Opuscar Video Production Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Firestore job ID to execute'
+        required: true
+        type: string
+      app_url:
+        description: 'Live Opuscar Studio Cloud Run base URL for OIDC claim and live log streaming'
+        required: true
+        type: string
+  schedule:
+    # Automatic contingency queue poller: picks up any queued jobs every 5 minutes without needing a client GitHub PAT
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: opuscar-render-${{ github.event.inputs.job_id || 'queue-poller' }}
+  cancel-in-progress: false
+
+env:
+  LEMO_OPUSCAR_HOME: /home/runner/lemo-opuscar
+  HF_DATASET_REPO: pearlyoscar/opuscar-studio-videos
+
+jobs:
+  produce-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout Opuscar Studio
+        uses: actions/checkout@v4
+
+      - name: Resolve target App URL
+        id: config
+        run: |
+          APP_URL="${{ github.event.inputs.app_url }}"
+          if [ -z "$APP_URL" ]; then
+            APP_URL="${{ vars.OPUSCAR_APP_URL }}"
+          fi
+          echo "app_url=${APP_URL}" >> "$GITHUB_OUTPUT"
+          echo "job_id=${{ github.event.inputs.job_id }}" >> "$GITHUB_OUTPUT"
+
+      - name: Fast exit if scheduled poll has no APP_URL configured yet
+        if: steps.config.outputs.app_url == ''
+        run: |
+          echo "No OPUSCAR_APP_URL variable or app_url input configured yet; skipping scheduled poll."
+          exit 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check queue before heavy restore (scheduled runs only)
+        id: precheck
+        if: github.event_name == 'schedule'
+        run: |
+          OIDC_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${{ steps.config.outputs.app_url }}" | jq -r '.value')
+          RESP=$(curl -sS -X POST "${{ steps.config.outputs.app_url }}/api/runner/peek-queue" \
+            -H "Authorization: Bearer ${OIDC_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          HAS_JOB=$(echo "$RESP" | jq -r '.hasJob // false')
+          echo "has_job=${HAS_JOB}" >> "$GITHUB_OUTPUT"
+          echo "Queue check: has_job=${HAS_JOB}"
+
+      - name: Stop early if queue is empty
+        if: github.event_name == 'schedule' && steps.precheck.outputs.has_job != 'true'
+        run: echo "No queued jobs waiting."
+
+      - name: Cache FFmpeg 7 static build
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg7
+          key: opuscar-ffmpeg-7.1-linux-amd64-v1
+
+      - name: Install FFmpeg 7+ (required by Lemo-Opuscar mux.sh)
+        if: (github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true') && steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg7
+          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz" -o /tmp/ffmpeg7.tar.xz
+          tar -xf /tmp/ffmpeg7.tar.xz -C /tmp
+          cp /tmp/ffmpeg-n7.1-latest-linux64-gpl-7.1/bin/ffmpeg ~/ffmpeg7/ffmpeg
+          cp /tmp/ffmpeg-n7.1-latest-linux64-gpl-7.1/bin/ffprobe ~/ffmpeg7/ffprobe
+          chmod +x ~/ffmpeg7/ffmpeg ~/ffmpeg7/ffprobe
+
+      - name: Add FFmpeg 7 to PATH
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        run: |
+          echo "$HOME/ffmpeg7" >> "$GITHUB_PATH"
+          "$HOME/ffmpeg7/ffmpeg" -version | head -n 1
+
+      - name: Clone or update Lemo-Opuscar style library
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        run: |
+          if [ ! -d "$LEMO_OPUSCAR_HOME/.git" ]; then
+            git clone --depth 1 --filter=blob:none --sparse --branch main https://github.com/lemomo-ai/lemo-opuscar.git "$LEMO_OPUSCAR_HOME"
+            cd "$LEMO_OPUSCAR_HOME"
+            git sparse-checkout set --no-cone '/*' '!/styles/*/demo/' '!/styleboard/' '!/docs/readme/' '!/docs/cover.jpg' '!/styles/*/poster.jpg' || true
+          fi
+          sha256sum "$LEMO_OPUSCAR_HOME/package.json" "$LEMO_OPUSCAR_HOME/requirements.txt" > /tmp/lemo-deps.sha256
+
+      - name: Cache pre-installed Lemo-Opuscar dependencies (Node, Playwright Chromium, Python venv)
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        id: cache-lemo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/lemo-opuscar/node_modules
+            /home/runner/lemo-opuscar/.venv
+            ~/.cache/ms-playwright
+            /home/runner/lemo-opuscar/core/tts
+          key: lemo-opuscar-deps-v2-${{ hashFiles('/tmp/lemo-deps.sha256') }}
+          restore-keys: |
+            lemo-opuscar-deps-v2-
+
+      - name: Ensure Lemo-Opuscar dependencies & Playwright browser ready
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        run: |
+          cd "$LEMO_OPUSCAR_HOME"
+          if [ ! -f node_modules/.lemo-ok ]; then
+            npm install --no-audit --no-fund --loglevel=error
+            touch node_modules/.lemo-ok
+          fi
+          node node_modules/playwright-core/cli.js install chromium-headless-shell
+          if [ ! -x .venv/bin/python ]; then
+            python3 -m venv .venv
+          fi
+          if [ ! -f .venv/.lemo-core-ok ]; then
+            .venv/bin/python -m pip install --quiet --upgrade pip
+            .venv/bin/python -m pip install --quiet -r requirements.txt huggingface_hub requests pillow numpy
+            touch .venv/.lemo-core-ok
+          fi
+          # Ensure runner helper packages exist in system python too
+          python3 -m pip install --quiet huggingface_hub requests
+
+      - name: Execute Hermes Lemo-Opuscar Production Agent
+        if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
+        env:
+          APP_URL: ${{ steps.config.outputs.app_url }}
+          JOB_ID: ${{ steps.config.outputs.job_id }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GITHUB_RUN_ID_STR: ${{ github.run_id }}
+        run: |
+          "$LEMO_OPUSCAR_HOME/.venv/bin/python" agent/hermes_opuscar.py

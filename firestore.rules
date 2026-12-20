@@ -1,0 +1,99 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection jobs (ID: job_{ts}_{rand}) -> server-owned video production tasks;
+//   fields: ownerId: string (required, immutable, size <= 128), mode: string, styleSlug: string,
+//   styleName: string, aspectRatio: string, durationSec: number, quality: string, status: string,
+//   progress: number, currentStage: string, planSteps: list, recentLogs: list, videoUrl: string,
+//   downloadUrl: string, posterUrl: string, createdAt: string, updatedAt: string.
+// - Collection userSettings (ID: {userId} == request.auth.uid) -> non-secret studio preferences (never stores API keys);
+//   fields: ownerId: string (required, immutable, == userId, size <= 128),
+//   providerName: string (optional, size <= 64), baseUrl: string (optional, https/http URL, size <= 256),
+//   modelId: string (optional, size <= 140), kieSelectedModel: string (optional, size <= 140),
+//   kieAutoLowestPrice: bool (optional), kieModality: string (optional, enum image|video|audio|all),
+//   defaultAspectRatio: string (optional, enum 16:9|9:16|1:1|4:5),
+//   defaultDurationSec: number (optional, 10..180),
+//   defaultQuality: string (optional, enum 720p24|1080p24|1080p30|1080p60),
+//   defaultStyleSlug: string (optional, size <= 64),
+//   updatedAt: string (required, size <= 48).
+// - Collection jobSecrets (ID: {jobId}) -> server-only transient OIDC claim store; zero client access.
+//
+// Access Matrix:
+// - /jobs/{jobId}: get/list -> owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (denied to clients).
+// - /userSettings/{userId}: get/delete -> owner only (isOwner(userId)); list -> denied; create/update -> owner only with strict isValidUserSettings(data) & immutable ownerId.
+// - /jobSecrets/{jobId}: all operations -> server only (denied to clients).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidUrl(url) {
+      return url is string && url.size() <= 256 && (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidUserSettings(data) {
+      return data.keys().hasAll(['ownerId', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'providerName',
+          'baseUrl',
+          'modelId',
+          'kieSelectedModel',
+          'kieAutoLowestPrice',
+          'kieModality',
+          'defaultAspectRatio',
+          'defaultDurationSec',
+          'defaultQuality',
+          'defaultStyleSlug',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 48
+        && (!('providerName' in data) || (data.providerName is string && data.providerName.size() <= 64))
+        && (!('baseUrl' in data) || isValidUrl(data.baseUrl))
+        && (!('modelId' in data) || (data.modelId is string && data.modelId.size() <= 140))
+        && (!('kieSelectedModel' in data) || (data.kieSelectedModel is string && data.kieSelectedModel.size() <= 140))
+        && (!('kieAutoLowestPrice' in data) || data.kieAutoLowestPrice is bool)
+        && (!('kieModality' in data) || (data.kieModality is string && data.kieModality in ['image', 'video', 'audio', 'all']))
+        && (!('defaultAspectRatio' in data) || (data.defaultAspectRatio is string && data.defaultAspectRatio in ['16:9', '9:16', '1:1', '4:5']))
+        && (!('defaultDurationSec' in data) || (data.defaultDurationSec is number && data.defaultDurationSec >= 10 && data.defaultDurationSec <= 180))
+        && (!('defaultQuality' in data) || (data.defaultQuality is string && data.defaultQuality in ['720p24', '1080p24', '1080p30', '1080p60']))
+        && (!('defaultStyleSlug' in data) || (data.defaultStyleSlug is string && data.defaultStyleSlug.size() <= 64 && data.defaultStyleSlug.matches("^[a-z0-9-]+$")));
+    }
+
+    match /jobs/{jobId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    match /userSettings/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.ownerId == userId
+        && isValidUserSettings(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && request.resource.data.ownerId == userId
+        && isValidUserSettings(request.resource.data);
+    }
+
+    match /jobSecrets/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+*.log
+.DS_Store
+out/
+films/
+.venv/
+__pycache__/
+*.pyc
+.cache/

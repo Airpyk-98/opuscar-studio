@@ -1,0 +1,352 @@
+import React, { useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  KeyRound,
+  Loader2,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  Tag,
+} from 'lucide-react';
+import {
+  getLowestPriceKieModel,
+  getSortedKieModels,
+  type KieModality,
+} from '../data/kieModels';
+import { PROVIDER_PRESETS, type UserStudioSettings } from '../types';
+
+interface Props {
+  settings: UserStudioSettings;
+  onChangeSettings: (next: UserStudioSettings) => void;
+  apiKey: string;
+  onChangeApiKey: (val: string) => void;
+  kieApiKey: string;
+  onChangeKieApiKey: (val: string) => void;
+  githubToken: string;
+  onChangeGithubToken: (val: string) => void;
+  onSavePreferences: () => Promise<void>;
+  onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
+  savingPrefs: boolean;
+}
+
+export const SettingsPanel: React.FC<Props> = ({
+  settings,
+  onChangeSettings,
+  apiKey,
+  onChangeApiKey,
+  kieApiKey,
+  onChangeKieApiKey,
+  githubToken,
+  onChangeGithubToken,
+  onSavePreferences,
+  onVerifyKieKey,
+  savingPrefs,
+}) => {
+  const [kieChecking, setKieChecking] = useState(false);
+  const [kieStatus, setKieStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const activePreset = PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0];
+  const sortedKieModels = getSortedKieModels(settings.kieModality);
+  const lowestModel = getLowestPriceKieModel(settings.kieModality);
+
+  const handleProviderChange = (name: string) => {
+    const preset = PROVIDER_PRESETS.find((p) => p.name === name);
+    if (!preset) return;
+    onChangeSettings({
+      ...settings,
+      providerName: preset.name,
+      baseUrl: preset.baseUrl,
+      modelId: preset.defaultModel,
+    });
+  };
+
+  const handleModalityChange = (mod: KieModality | 'all') => {
+    const cheapest = getLowestPriceKieModel(mod);
+    onChangeSettings({
+      ...settings,
+      kieModality: mod,
+      kieSelectedModel: settings.kieAutoLowestPrice ? cheapest.id : settings.kieSelectedModel,
+    });
+  };
+
+  const handleToggleLowestPrice = () => {
+    const nextAuto = !settings.kieAutoLowestPrice;
+    const cheapest = getLowestPriceKieModel(settings.kieModality);
+    onChangeSettings({
+      ...settings,
+      kieAutoLowestPrice: nextAuto,
+      kieSelectedModel: nextAuto ? cheapest.id : settings.kieSelectedModel,
+    });
+  };
+
+  const handleVerifyKie = async () => {
+    setKieChecking(true);
+    setKieStatus(null);
+    try {
+      const res = await onVerifyKieKey();
+      if (res.valid) {
+        const creditText = res.credits !== null && res.credits !== undefined ? ` · Balance: ${res.credits} credits` : '';
+        setKieStatus({ ok: true, text: `${res.message || 'Verified'}${creditText}` });
+      } else {
+        setKieStatus({ ok: false, text: res.error || 'Could not verify key.' });
+      }
+    } catch (err) {
+      setKieStatus({ ok: false, text: err instanceof Error ? err.message : 'Verification error' });
+    } finally {
+      setKieChecking(false);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 820, margin: '0 auto' }}>
+      {/* AI Provider & DeepSeek V4.1 Config */}
+      <div className="ios-card">
+        <div className="card-eyebrow">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <KeyRound size={14} />
+            AI Agent Provider (OpenAI-Compatible)
+          </span>
+          <span style={{ color: 'var(--blue)' }}>Hermes Skill Agent</span>
+        </div>
+
+        <div className="field-stack" style={{ marginTop: 4 }}>
+          <div className="field-group">
+            <label className="field-label" htmlFor="provider-select">
+              Provider Preset
+              <span className="field-hint">Interchangeable NVIDIA NIM or any OpenAI-compatible API</span>
+            </label>
+            <select
+              id="provider-select"
+              className="ios-select"
+              value={settings.providerName}
+              onChange={(e) => handleProviderChange(e.target.value)}
+            >
+              {PROVIDER_PRESETS.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="base-url-input">API Base URL</label>
+            <input
+              id="base-url-input"
+              className="ios-input"
+              type="url"
+              value={settings.baseUrl}
+              onChange={(e) => onChangeSettings({ ...settings, baseUrl: e.target.value })}
+              placeholder="https://integrate.api.nvidia.com/v1"
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="model-id-input">
+              Model ID
+              <span className="field-hint">Default: DeepSeek V4.1 latest</span>
+            </label>
+            <input
+              id="model-id-input"
+              className="ios-input"
+              type="text"
+              value={settings.modelId}
+              onChange={(e) => onChangeSettings({ ...settings, modelId: e.target.value })}
+              placeholder="deepseek-ai/deepseek-v4.1-flash"
+            />
+            {activePreset.models.length > 0 && (
+              <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0 }}>
+                {activePreset.models.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`chip-btn ${settings.modelId === m ? 'active' : ''}`}
+                    onClick={() => onChangeSettings({ ...settings, modelId: m })}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="llm-api-key">
+              NVIDIA / OpenAI API Key
+              <span className="field-hint">Kept on this device only · purged after runner claim</span>
+            </label>
+            <input
+              id="llm-api-key"
+              className="ios-input"
+              type="password"
+              autoComplete="off"
+              value={apiKey}
+              onChange={(e) => onChangeApiKey(e.target.value)}
+              placeholder="nvapi-... or sk-..."
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Kie.ai API Key + Lowest Price Model Picker */}
+      <div className="ios-card">
+        <div className="card-eyebrow">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Sparkles size={14} />
+            Kie.ai Media Engine (kie.ai)
+          </span>
+          <span style={{ color: kieApiKey ? 'var(--green)' : 'var(--ink-tertiary)' }}>
+            {kieApiKey ? 'Key Active' : 'Optional'}
+          </span>
+        </div>
+
+        <p style={{ margin: '0 0 14px', fontSize: 13.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+          Insert your <strong>kie.ai</strong> API key to browse models sorted by the <strong>lowest price possible</strong> and automatically pick or choose the exact model for visual asset generation.
+        </p>
+
+        <div className="field-group">
+          <label className="field-label" htmlFor="kie-api-key">
+            Kie.ai API Key
+            <span className="field-hint">Bearer key from kie.ai/api-key</span>
+          </label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              id="kie-api-key"
+              className="ios-input"
+              type="password"
+              autoComplete="off"
+              value={kieApiKey}
+              onChange={(e) => onChangeKieApiKey(e.target.value)}
+              placeholder="Paste your kie.ai API key..."
+            />
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={handleVerifyKie}
+              disabled={!kieApiKey.trim() || kieChecking}
+              style={{ flex: '0 0 auto' }}
+            >
+              {kieChecking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
+              Verify
+            </button>
+          </div>
+        </div>
+
+        {kieStatus && (
+          <div className={`alert-banner ${kieStatus.ok ? 'success' : 'error'}`} style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>{kieStatus.text}</span>
+          </div>
+        )}
+
+        {kieApiKey.trim().length > 0 && (
+          <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--separator)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
+              <div>
+                <div style={{ fontSize: 14.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Tag size={15} style={{ color: 'var(--green)' }} />
+                  Auto-Select Lowest Price Model
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                  Cheapest in {settings.kieModality === 'all' ? 'all models' : settings.kieModality}: <strong>{lowestModel.name}</strong> ({lowestModel.priceLabel})
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.kieAutoLowestPrice}
+                className={`ios-switch ${settings.kieAutoLowestPrice ? 'on' : ''}`}
+                onClick={handleToggleLowestPrice}
+              />
+            </div>
+
+            <div className="segmented" style={{ marginBottom: 12 }}>
+              {(['image', 'video', 'audio', 'all'] as const).map((mod) => (
+                <button
+                  key={mod}
+                  type="button"
+                  className={`seg-btn ${settings.kieModality === mod ? 'active' : ''}`}
+                  onClick={() => handleModalityChange(mod)}
+                  style={{ textTransform: 'capitalize' }}
+                >
+                  {mod}
+                </button>
+              ))}
+            </div>
+
+            <div className="kie-model-list">
+              {sortedKieModels.map((model, idx) => {
+                const isSelected = settings.kieSelectedModel === model.id;
+                return (
+                  <button
+                    key={model.id}
+                    type="button"
+                    className={`kie-model-row ${isSelected ? 'selected' : ''}`}
+                    onClick={() =>
+                      onChangeSettings({
+                        ...settings,
+                        kieSelectedModel: model.id,
+                        kieAutoLowestPrice: idx === 0,
+                      })
+                    }
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 700 }}>{model.name}</span>
+                        {idx === 0 && (
+                          <span className="status-badge completed">Lowest Price</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-tertiary)', marginTop: 2 }}>
+                        {model.provider} · {model.modality.toUpperCase()} · {model.resolution} · {model.creditsLabel}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <span className="price-pill">{model.priceLabel}</span>
+                      {isSelected && <Check size={16} style={{ color: 'var(--blue)' }} />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Instant Dispatch Token (Optional) */}
+      <div className="ios-card">
+        <div className="card-eyebrow">
+          <span>Runner Instant Trigger (Optional)</span>
+          <span style={{ color: githubToken ? 'var(--green)' : 'var(--ink-tertiary)' }}>
+            {githubToken ? 'Instant <2s Dispatch' : 'Auto Queue Pickup Active'}
+          </span>
+        </div>
+        <p style={{ margin: '0 0 12px', fontSize: 13.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+          Jobs automatically run via scheduled runner pickup without a token. Add a fine-grained GitHub token with <code>Actions: write</code> on <code>Airpyk-98/opuscar-studio</code> to trigger runs in under 2 seconds.
+        </p>
+        <input
+          id="github-pat-input"
+          className="ios-input"
+          type="password"
+          autoComplete="off"
+          value={githubToken}
+          onChange={(e) => onChangeGithubToken(e.target.value)}
+          placeholder="Optional: ghp_... or github_pat_... (stored on this device only)"
+        />
+      </div>
+
+      <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
+        <button
+          type="button"
+          className="primary-run-btn"
+          style={{ width: 'auto', padding: '12px 22px' }}
+          onClick={onSavePreferences}
+          disabled={savingPrefs}
+        >
+          {savingPrefs ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
+          Save Studio Preferences
+        </button>
+      </div>
+    </div>
+  );
+};

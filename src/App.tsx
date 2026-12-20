@@ -1,0 +1,937 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  Activity,
+  Clapperboard,
+  FileText,
+  Moon,
+  Play,
+  Search,
+  Settings,
+  Sliders,
+  Sparkles,
+  Sun,
+  Type,
+  Wand2,
+} from 'lucide-react';
+import {
+  auth,
+  db,
+  getStandaloneUrl,
+  handleFirestoreError,
+  OperationType,
+  signInWithGoogle,
+  signOutUser,
+} from './firebase';
+import { LEMO_CATEGORIES, LEMO_STYLES } from './data/lemoStyles';
+import { getLowestPriceKieModel, KIE_MODELS } from './data/kieModels';
+import { LiveJobMonitor } from './components/LiveJobMonitor';
+import { SettingsPanel } from './components/SettingsPanel';
+import { AccountLibrarySheet } from './components/AccountLibrarySheet';
+import type {
+  AspectRatio,
+  CreationMode,
+  UserStudioSettings,
+  VideoJob,
+  VideoQuality,
+  VoiceMode,
+} from './types';
+
+type TabKey = 'studio' | 'productions' | 'settings';
+
+const DEFAULT_SETTINGS: UserStudioSettings = {
+  providerName: 'NVIDIA NIM',
+  baseUrl: 'https://integrate.api.nvidia.com/v1',
+  modelId: 'deepseek-ai/deepseek-v4.1-flash',
+  kieSelectedModel: getLowestPriceKieModel('image').id,
+  kieAutoLowestPrice: true,
+  kieModality: 'image',
+  defaultAspectRatio: '16:9',
+  defaultDurationSec: 30,
+  defaultQuality: '1080p24',
+  defaultStyleSlug: 'stick-explainer',
+};
+
+const ASPECT_OPTIONS: { id: AspectRatio; label: string; sub: string; w: number; h: number }[] = [
+  { id: '16:9', label: '16:9', sub: 'Widescreen', w: 28, h: 16 },
+  { id: '9:16', label: '9:16', sub: 'Vertical', w: 16, h: 28 },
+  { id: '1:1', label: '1:1', sub: 'Square', w: 22, h: 22 },
+  { id: '4:5', label: '4:5', sub: 'Portrait', w: 18, h: 23 },
+];
+
+const QUALITY_OPTIONS: { id: VideoQuality; title: string; sub: string }[] = [
+  { id: '720p24', title: 'Draft 720p', sub: '24 fps · Fastest render' },
+  { id: '1080p24', title: 'Standard 1080p', sub: '24 fps · Film cadence' },
+  { id: '1080p30', title: 'High 1080p', sub: '30 fps · Smooth social' },
+  { id: '1080p60', title: 'Cinema 1080p', sub: '60 fps · Ultra fluid' },
+];
+
+const DURATION_CHIPS = [15, 30, 45, 60, 90, 120];
+
+export function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  );
+  const [tab, setTab] = useState<TabKey>('studio');
+  const [user, setUser] = useState<User | null>(null);
+  const [authPopupFallback, setAuthPopupFallback] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+
+  // Studio Composer State
+  const [mode, setMode] = useState<CreationMode>('ai_auto');
+  const [inputTitle, setInputTitle] = useState('');
+  const [inputScript, setInputScript] = useState('');
+  const [inputPrompt, setInputPrompt] = useState('');
+  const [styleSlug, setStyleSlug] = useState('stick-explainer');
+  const [styleSearch, setStyleSearch] = useState('');
+  const [styleCategory, setStyleCategory] = useState<string>('Featured');
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
+  const [durationSec, setDurationSec] = useState<number>(30);
+  const [quality, setQuality] = useState<VideoQuality>('1080p24');
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>('auto');
+
+  // Settings & On-Device Session Keys (keys stay strictly in sessionStorage)
+  const [settings, setSettings] = useState<UserStudioSettings>(DEFAULT_SETTINGS);
+  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('opuscar_llm_key') || '');
+  const [kieApiKey, setKieApiKey] = useState(() => sessionStorage.getItem('opuscar_kie_key') || '');
+  const [githubToken, setGithubToken] = useState(() => sessionStorage.getItem('opuscar_gh_key') || '');
+  const [savingPrefs, setSavingPrefs] = useState(false);
+
+  // Realtime Jobs from Firestore
+  const [jobs, setJobs] = useState<VideoJob[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'error' | 'info' | 'success'; text: string } | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    sessionStorage.setItem('opuscar_llm_key', apiKey);
+  }, [apiKey]);
+
+  useEffect(() => {
+    sessionStorage.setItem('opuscar_kie_key', kieApiKey);
+  }, [kieApiKey]);
+
+  useEffect(() => {
+    sessionStorage.setItem('opuscar_gh_key', githubToken);
+  }, [githubToken]);
+
+  // Auth & Scoped Firestore Listeners
+  useEffect(() => {
+    let unsubJobs: Unsubscribe | null = null;
+    let unsubSettings: Unsubscribe | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
+      unsubJobs?.();
+      unsubSettings?.();
+      unsubJobs = null;
+      unsubSettings = null;
+      setUser(currentUser);
+
+      if (!currentUser) {
+        setJobs([]);
+        return;
+      }
+
+      const jobsQuery = query(
+        collection(db, 'jobs'),
+        where('ownerId', '==', currentUser.uid)
+      );
+      unsubJobs = onSnapshot(
+        jobsQuery,
+        (snap) => {
+          const list: VideoJob[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<VideoJob, 'id'>),
+          }));
+          list.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+          setJobs(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'jobs')
+      );
+
+      unsubSettings = onSnapshot(
+        doc(db, 'userSettings', currentUser.uid),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as Partial<UserStudioSettings>;
+            setSettings((prev) => ({ ...prev, ...data }));
+            if (data.defaultAspectRatio) setAspectRatio(data.defaultAspectRatio);
+            if (data.defaultDurationSec) setDurationSec(Number(data.defaultDurationSec));
+            if (data.defaultQuality) setQuality(data.defaultQuality);
+            if (data.defaultStyleSlug) setStyleSlug(data.defaultStyleSlug);
+          }
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `userSettings/${currentUser.uid}`)
+      );
+    });
+
+    return () => {
+      unsubAuth();
+      unsubJobs?.();
+      unsubSettings?.();
+    };
+  }, []);
+
+  const selectedStyle = useMemo(
+    () => LEMO_STYLES.find((s) => s.slug === styleSlug) || LEMO_STYLES[0],
+    [styleSlug]
+  );
+
+  const filteredStyles = useMemo(() => {
+    const q = styleSearch.trim().toLowerCase();
+    return LEMO_STYLES.filter((s) => {
+      const matchSearch =
+        !q ||
+        s.name.toLowerCase().includes(q) ||
+        s.slug.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q) ||
+        s.demo.toLowerCase().includes(q);
+      if (!matchSearch) return false;
+      if (q) return true;
+      if (styleCategory === 'Featured') return s.featured;
+      if (styleCategory === 'All') return true;
+      return s.category === styleCategory;
+    });
+  }, [styleSearch, styleCategory]);
+
+  const activeRunningJob = useMemo(
+    () => jobs.find((j) => !['completed', 'failed'].includes(j.status)) || null,
+    [jobs]
+  );
+  const uploadedCount = useMemo(
+    () => jobs.filter((j) => j.status === 'completed' && Boolean(j.videoUrl)).length,
+    [jobs]
+  );
+
+  const activeKieModel = useMemo(() => {
+    if (!kieApiKey.trim()) return null;
+    if (settings.kieAutoLowestPrice) return getLowestPriceKieModel(settings.kieModality);
+    return KIE_MODELS.find((m) => m.id === settings.kieSelectedModel) || getLowestPriceKieModel(settings.kieModality);
+  }, [kieApiKey, settings.kieAutoLowestPrice, settings.kieModality, settings.kieSelectedModel]);
+
+  const ensureSignedIn = async (): Promise<User | null> => {
+    if (auth.currentUser) return auth.currentUser;
+    try {
+      setAuthPopupFallback(false);
+      const signedIn = await signInWithGoogle();
+      return signedIn;
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (
+        window.self !== window.top ||
+        ['auth/popup-blocked', 'auth/popup-closed-by-user', 'auth/cancelled-popup-request', 'auth/unauthorized-domain'].includes(code)
+      ) {
+        setAuthPopupFallback(true);
+      }
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Sign-in was cancelled or blocked.',
+      });
+      return null;
+    }
+  };
+
+  const handleRunProduction = async () => {
+    setBanner(null);
+    if (mode === 'title_only' && !inputTitle.trim()) {
+      setBanner({ type: 'error', text: 'Please enter a video title for Title Only mode.' });
+      return;
+    }
+    if (mode === 'title_and_script' && (!inputTitle.trim() || !inputScript.trim())) {
+      setBanner({ type: 'error', text: 'Please provide both a title and a script.' });
+      return;
+    }
+
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return;
+
+    setSubmitting(true);
+    try {
+      const idToken = await signedInUser.getIdToken();
+      const resp = await fetch('/api/jobs/run', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode,
+          inputTitle: inputTitle.trim(),
+          inputScript: inputScript.trim(),
+          inputPrompt: inputPrompt.trim(),
+          styleSlug: selectedStyle.slug,
+          styleName: selectedStyle.name,
+          styleCategory: selectedStyle.category,
+          aspectRatio,
+          durationSec,
+          quality,
+          voiceMode,
+          providerName: settings.providerName,
+          baseUrl: settings.baseUrl,
+          modelId: settings.modelId,
+          apiKey: apiKey.trim(),
+          kieEnabled: Boolean(kieApiKey.trim() && activeKieModel),
+          kieApiKey: kieApiKey.trim(),
+          kieModelId: activeKieModel?.id || '',
+          kieModelPrice: activeKieModel?.priceLabel || '',
+          githubToken: githubToken.trim(),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Failed to launch production job.');
+      }
+      setSelectedJobId(data.jobId);
+      setTab('productions');
+      setBanner({
+        type: 'success',
+        text:
+          data.dispatchMode === 'instant'
+            ? 'Production dispatched! Live progress and logs are streaming below.'
+            : 'Production logged & queued for automatic runner pickup. Live status will update automatically.',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to start production.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSavePreferences = async () => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return;
+    setSavingPrefs(true);
+    setBanner(null);
+    const payload: UserStudioSettings = {
+      ownerId: signedInUser.uid,
+      providerName: settings.providerName,
+      baseUrl: settings.baseUrl,
+      modelId: settings.modelId,
+      kieSelectedModel: activeKieModel?.id || settings.kieSelectedModel,
+      kieAutoLowestPrice: settings.kieAutoLowestPrice,
+      kieModality: settings.kieModality,
+      defaultAspectRatio: aspectRatio,
+      defaultDurationSec: durationSec,
+      defaultQuality: quality,
+      defaultStyleSlug: styleSlug,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await setDoc(doc(db, 'userSettings', signedInUser.uid), payload, { merge: true });
+      setBanner({ type: 'success', text: 'Studio preferences saved to your account.' });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `userSettings/${signedInUser.uid}`);
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const handleVerifyKieKey = async () => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return { valid: false, error: 'Please sign in first.' };
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/kie/check', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ kieApiKey: kieApiKey.trim() }),
+    });
+    return await res.json();
+  };
+
+  const handleSyncJob = async (jobId: string) => {
+    if (!auth.currentUser) return;
+    const idToken = await auth.currentUser.getIdToken();
+    await fetch(`/api/jobs/${jobId}/sync`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    if (!auth.currentUser) return;
+    const idToken = await auth.currentUser.getIdToken();
+    await fetch(`/api/jobs/${jobId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+  };
+
+  const scriptWordCount = inputScript.trim() ? inputScript.trim().split(/\s+/).length : 0;
+
+  return (
+    <div className="app-shell">
+      {/* Frosted Glass iPhone-style Top Navigation */}
+      <header className="ios-header">
+        <div className="ios-header-inner">
+          <div className="brand-lockup">
+            <div className="brand-icon">
+              <Clapperboard size={18} />
+            </div>
+            <div>
+              <div className="brand-title">Opuscar Studio</div>
+              <div className="brand-sub">Lemo-Opuscar Code Cinema</div>
+            </div>
+          </div>
+
+          <nav className="desktop-nav" aria-label="Primary Navigation">
+            <button
+              type="button"
+              className={`nav-pill ${tab === 'studio' ? 'active' : ''}`}
+              onClick={() => setTab('studio')}
+            >
+              <Wand2 size={14} />
+              Studio
+            </button>
+            <button
+              type="button"
+              className={`nav-pill ${tab === 'productions' ? 'active' : ''}`}
+              onClick={() => setTab('productions')}
+            >
+              <Activity size={14} />
+              Productions
+              {jobs.length > 0 && <span className="nav-badge">{jobs.length}</span>}
+            </button>
+            <button
+              type="button"
+              className={`nav-pill ${tab === 'settings' ? 'active' : ''}`}
+              onClick={() => setTab('settings')}
+            >
+              <Settings size={14} />
+              API & Keys
+            </button>
+          </nav>
+
+          <div className="header-actions">
+            <button
+              type="button"
+              className="icon-circle-btn"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              aria-label="Toggle appearance"
+              title="Toggle Light / Dark mode"
+            >
+              {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+            </button>
+
+            {user ? (
+              <button
+                type="button"
+                className="avatar-trigger"
+                onClick={() => setLibraryOpen(true)}
+                title="Open your account & uploaded animations"
+              >
+                {user.photoURL ? (
+                  <img src={user.photoURL} alt={user.displayName || 'Account'} className="avatar-img" />
+                ) : (
+                  <span className="avatar-img">
+                    {(user.displayName || user.email || 'U').slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <div className="avatar-meta">
+                  <span className="avatar-name">{user.displayName || user.email}</span>
+                  <span className="avatar-count">{uploadedCount} uploaded</span>
+                </div>
+              </button>
+            ) : (
+              <button type="button" className="signin-pill" onClick={ensureSignedIn}>
+                Sign in with Google
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="main-container">
+        {authPopupFallback && (
+          <div className="alert-banner info" role="alert">
+            <span>Sign-in popup was blocked in embedded preview. Open in a full browser tab to sign in.</span>
+            <a
+              href={getStandaloneUrl()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="secondary-btn"
+            >
+              Open in Browser to Sign In
+            </a>
+          </div>
+        )}
+
+        {banner && (
+          <div className={`alert-banner ${banner.type}`} role="status">
+            <span>{banner.text}</span>
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              style={{ border: 'none', background: 'transparent', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Dynamic Page Header + Active Live Progress Pill */}
+        <div className="page-hero">
+          <div>
+            <h1>
+              {tab === 'studio' && 'Create Animation'}
+              {tab === 'productions' && 'Live Productions'}
+              {tab === 'settings' && 'API & Model Settings'}
+            </h1>
+            <p>
+              {tab === 'studio' &&
+                'Pick your writing mode, choose from all 99 Lemo-Opuscar styles, set presets, and launch production.'}
+              {tab === 'productions' &&
+                'Track live percentage progress, renewing plan steps, streaming logs, and instant video previews.'}
+              {tab === 'settings' &&
+                'Configure DeepSeek V4.1 on NVIDIA NIM, any OpenAI-compatible key, and Kie.ai lowest-price models.'}
+            </p>
+          </div>
+
+          {activeRunningJob && tab !== 'productions' && (
+            <button
+              type="button"
+              className="live-pill-bar"
+              onClick={() => {
+                setSelectedJobId(activeRunningJob.id);
+                setTab('productions');
+              }}
+            >
+              <span className="live-dot" />
+              <span style={{ fontSize: 13, fontWeight: 600 }}>
+                {activeRunningJob.resolvedTitle || activeRunningJob.styleName}
+              </span>
+              <span style={{ fontSize: 13, fontWeight: 700, fontVariantNumeric: 'tabular-nums', opacity: 0.9 }}>
+                {Math.round(activeRunningJob.progress || 0)}%
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* TAB 1: STUDIO COMPOSER */}
+        {tab === 'studio' && (
+          <div className="studio-grid">
+            {/* Left Column: Script Input & 99 Lemo-Opuscar Styles */}
+            <div>
+              <section className="ios-card">
+                <div className="card-eyebrow">
+                  <span>1. Story & Script Mode</span>
+                  <span>
+                    {mode === 'ai_auto' && 'AI writes title & script'}
+                    {mode === 'title_only' && 'AI expands your title'}
+                    {mode === 'title_and_script' && 'Exact manual script'}
+                  </span>
+                </div>
+
+                <div className="segmented" role="tablist" aria-label="Script Input Mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'ai_auto'}
+                    className={`seg-btn ${mode === 'ai_auto' ? 'active' : ''}`}
+                    onClick={() => setMode('ai_auto')}
+                  >
+                    <Sparkles size={14} />
+                    AI Full Auto
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'title_only'}
+                    className={`seg-btn ${mode === 'title_only' ? 'active' : ''}`}
+                    onClick={() => setMode('title_only')}
+                  >
+                    <Type size={14} />
+                    Title Only
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'title_and_script'}
+                    className={`seg-btn ${mode === 'title_and_script' ? 'active' : ''}`}
+                    onClick={() => setMode('title_and_script')}
+                  >
+                    <FileText size={14} />
+                    Title + Script
+                  </button>
+                </div>
+
+                <div className="field-stack">
+                  {mode === 'ai_auto' && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="ai-prompt">
+                        Topic or Creative Spark
+                        <span className="field-hint">Optional — leave blank for AI to pick a standout concept</span>
+                      </label>
+                      <textarea
+                        id="ai-prompt"
+                        className="ios-textarea"
+                        style={{ minHeight: 96 }}
+                        value={inputPrompt}
+                        onChange={(e) => setInputPrompt(e.target.value)}
+                        placeholder="e.g., How compound interest quietly turns $10 a day into a fortune, or leave blank for a surprise story..."
+                      />
+                    </div>
+                  )}
+
+                  {(mode === 'title_only' || mode === 'title_and_script') && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="video-title">
+                        Video Title
+                        <span className="field-hint">{inputTitle.length}/200</span>
+                      </label>
+                      <input
+                        id="video-title"
+                        className="ios-input"
+                        type="text"
+                        maxLength={200}
+                        value={inputTitle}
+                        onChange={(e) => setInputTitle(e.target.value)}
+                        placeholder="e.g., Why One Tiny Habit Rewires Your Entire Day"
+                      />
+                    </div>
+                  )}
+
+                  {mode === 'title_and_script' && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="video-script">
+                        Full Narration Script
+                        <span className="field-hint">
+                          {scriptWordCount} words · ~{Math.max(10, Math.round(scriptWordCount / 2.3))}s read
+                        </span>
+                      </label>
+                      <textarea
+                        id="video-script"
+                        className="ios-textarea"
+                        value={inputScript}
+                        onChange={(e) => setInputScript(e.target.value)}
+                        placeholder="Paste or write your exact script here. The agent will animate every beat without altering your words..."
+                      />
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Lemo-Opuscar 99-Style Gallery */}
+              <section className="ios-card">
+                <div className="card-eyebrow">
+                  <span>2. Lemo-Opuscar Style ({LEMO_STYLES.length} Styles)</span>
+                  <span style={{ color: 'var(--blue)' }}>{selectedStyle.name}</span>
+                </div>
+
+                <div className="style-search-row">
+                  <div className="search-wrap">
+                    <Search size={15} className="search-icon" />
+                    <input
+                      id="style-search"
+                      className="ios-input"
+                      type="search"
+                      value={styleSearch}
+                      onChange={(e) => setStyleSearch(e.target.value)}
+                      placeholder="Search Stick-figure, Whiteboard, Impasto, Ukiyo-e, Blueprint..."
+                    />
+                  </div>
+                </div>
+
+                <div className="category-rail">
+                  {['Featured', 'All', ...LEMO_CATEGORIES].map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`cat-chip ${styleCategory === cat && !styleSearch ? 'active' : ''}`}
+                      onClick={() => {
+                        setStyleSearch('');
+                        setStyleCategory(cat);
+                      }}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="styles-grid">
+                  {filteredStyles.map((st) => {
+                    const isSel = st.slug === styleSlug;
+                    return (
+                      <button
+                        key={st.slug}
+                        type="button"
+                        className={`style-tile ${isSel ? 'selected' : ''}`}
+                        onClick={() => setStyleSlug(st.slug)}
+                      >
+                        <div className="swatch-strip">
+                          {st.swatches.map((hex, idx) => (
+                            <span key={idx} className="swatch-dot" style={{ background: hex }} />
+                          ))}
+                          {st.needsImageGen && (
+                            <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 700, color: 'var(--orange)' }}>
+                              ✦ Kie.ai
+                            </span>
+                          )}
+                        </div>
+                        <div className="style-tile-name">{st.name}</div>
+                        <div className="style-tile-meta">
+                          <span>{st.category}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+
+            {/* Right Column: Presets + Run Summary */}
+            <div>
+              <section className="ios-card">
+                <div className="card-eyebrow">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Sliders size={13} />
+                    3. Output Presets
+                  </span>
+                  <span>
+                    {aspectRatio} · {durationSec}s
+                  </span>
+                </div>
+
+                <div className="field-stack" style={{ marginTop: 4 }}>
+                  <div className="field-group">
+                    <div className="field-label">Aspect Ratio</div>
+                    <div className="aspect-grid">
+                      {ASPECT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`aspect-btn ${aspectRatio === opt.id ? 'active' : ''}`}
+                          onClick={() => setAspectRatio(opt.id)}
+                        >
+                          <div className="aspect-frame" style={{ width: opt.w, height: opt.h }} />
+                          <span className="aspect-label">{opt.label}</span>
+                          <span className="aspect-sub">{opt.sub}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="duration-slider">
+                      Video Duration
+                      <span className="field-hint" style={{ color: 'var(--blue)', fontWeight: 700 }}>
+                        {durationSec} seconds
+                      </span>
+                    </label>
+                    <div className="duration-chips">
+                      {DURATION_CHIPS.map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          className={`chip-btn ${durationSec === sec ? 'active' : ''}`}
+                          onClick={() => setDurationSec(sec)}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      id="duration-slider"
+                      className="ios-range"
+                      type="range"
+                      min={10}
+                      max={180}
+                      step={5}
+                      value={durationSec}
+                      onChange={(e) => setDurationSec(Number(e.target.value))}
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <div className="field-label">Video Quality</div>
+                    <div className="quality-grid">
+                      {QUALITY_OPTIONS.map((q) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          className={`quality-btn ${quality === q.id ? 'active' : ''}`}
+                          onClick={() => setQuality(q.id)}
+                        >
+                          <div className="quality-title">{q.title}</div>
+                          <div className="quality-sub">{q.sub}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="field-group">
+                    <div className="field-label">Audio & Score</div>
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={`seg-btn ${voiceMode === 'auto' ? 'active' : ''}`}
+                        onClick={() => setVoiceMode('auto')}
+                      >
+                        Auto Soundtrack
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${voiceMode === 'silent' ? 'active' : ''}`}
+                        onClick={() => setVoiceMode('silent')}
+                      >
+                        Visual Only
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Engine Summary & Primary Launch Card */}
+              <section className="ios-card">
+                <div className="card-eyebrow">
+                  <span>4. Production Engine</span>
+                  <button
+                    type="button"
+                    onClick={() => setTab('settings')}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--blue)',
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      padding: 0,
+                    }}
+                  >
+                    Configure Keys →
+                  </button>
+                </div>
+
+                <div className="engine-summary">
+                  <div className="engine-row">
+                    <span>Style</span>
+                    <strong>{selectedStyle.name}</strong>
+                  </div>
+                  <div className="engine-row">
+                    <span>AI Model</span>
+                    <strong>{settings.modelId}</strong>
+                  </div>
+                  <div className="engine-row">
+                    <span>AI API Key</span>
+                    <strong style={{ color: apiKey ? 'var(--green)' : 'var(--orange)' }}>
+                      {apiKey ? 'Ready (Session)' : 'Not set (Studio Fallback)'}
+                    </strong>
+                  </div>
+                  <div className="engine-row">
+                    <span>Kie.ai Media</span>
+                    <strong style={{ color: activeKieModel ? 'var(--green)' : 'var(--ink-tertiary)' }}>
+                      {activeKieModel ? `${activeKieModel.name} (${activeKieModel.priceLabel})` : 'Off'}
+                    </strong>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  id="run-production-btn"
+                  className="primary-run-btn"
+                  onClick={handleRunProduction}
+                  disabled={submitting}
+                >
+                  <Play size={17} fill="currentColor" />
+                  {submitting ? 'Starting Production...' : 'Run Production'}
+                </button>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: LIVE PRODUCTIONS */}
+        {tab === 'productions' && (
+          <LiveJobMonitor
+            jobs={jobs}
+            selectedJobId={selectedJobId}
+            onSelectJob={setSelectedJobId}
+            onSyncJob={handleSyncJob}
+            onDeleteJob={handleDeleteJob}
+          />
+        )}
+
+        {/* TAB 3: SETTINGS & API KEYS */}
+        {tab === 'settings' && (
+          <SettingsPanel
+            settings={settings}
+            onChangeSettings={setSettings}
+            apiKey={apiKey}
+            onChangeApiKey={setApiKey}
+            kieApiKey={kieApiKey}
+            onChangeKieApiKey={setKieApiKey}
+            githubToken={githubToken}
+            onChangeGithubToken={setGithubToken}
+            onSavePreferences={handleSavePreferences}
+            onVerifyKieKey={handleVerifyKieKey}
+            savingPrefs={savingPrefs}
+          />
+        )}
+      </main>
+
+      {/* Mobile iOS Frosted Bottom Tab Bar */}
+      <nav className="mobile-tab-bar" aria-label="Mobile Navigation">
+        <button
+          type="button"
+          className={`mobile-tab-btn ${tab === 'studio' ? 'active' : ''}`}
+          onClick={() => setTab('studio')}
+        >
+          <Wand2 size={20} />
+          <span>Studio</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab-btn ${tab === 'productions' ? 'active' : ''}`}
+          onClick={() => setTab('productions')}
+        >
+          <Activity size={20} />
+          <span>Live ({jobs.length})</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab-btn ${tab === 'settings' ? 'active' : ''}`}
+          onClick={() => setTab('settings')}
+        >
+          <Settings size={20} />
+          <span>API & Keys</span>
+        </button>
+      </nav>
+
+      {/* Account Avatar Sheet: All Successfully Uploaded Animations */}
+      <AccountLibrarySheet
+        open={libraryOpen}
+        user={user}
+        jobs={jobs}
+        onClose={() => setLibraryOpen(false)}
+        onSignOut={async () => {
+          await signOutUser();
+          setLibraryOpen(false);
+        }}
+        onOpenJob={(jobId) => {
+          setSelectedJobId(jobId);
+          setTab('productions');
+        }}
+      />
+    </div>
+  );
+}
+
+export default App;

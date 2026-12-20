@@ -1,0 +1,320 @@
+{
+  "entities": {
+    "VideoJob": {
+      "title": "Video Production Job",
+      "description": "A Lemo-Opuscar video generation task tracked in real time from dispatch through Hugging Face upload. Written exclusively by the authenticated backend server; read by its owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the job owner",
+          "maxLength": 128
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Email address of the job owner",
+          "maxLength": 256
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the job owner",
+          "maxLength": 160
+        },
+        "mode": {
+          "type": "string",
+          "description": "Input creation mode: ai_auto, title_only, or title_and_script",
+          "maxLength": 32
+        },
+        "inputTitle": {
+          "type": "string",
+          "description": "User-provided video title",
+          "maxLength": 240
+        },
+        "inputScript": {
+          "type": "string",
+          "description": "User-provided video script",
+          "maxLength": 20000
+        },
+        "inputPrompt": {
+          "type": "string",
+          "description": "Optional topic or creative direction when AI generates title and script",
+          "maxLength": 2000
+        },
+        "resolvedTitle": {
+          "type": "string",
+          "description": "Final title used by the production agent",
+          "maxLength": 240
+        },
+        "resolvedScript": {
+          "type": "string",
+          "description": "Final script generated or refined by the agent",
+          "maxLength": 25000
+        },
+        "styleSlug": {
+          "type": "string",
+          "description": "Lemo-Opuscar style folder slug",
+          "maxLength": 64
+        },
+        "styleName": {
+          "type": "string",
+          "description": "Human-readable Lemo-Opuscar style name",
+          "maxLength": 120
+        },
+        "styleCategory": {
+          "type": "string",
+          "description": "Lemo-Opuscar style category",
+          "maxLength": 80
+        },
+        "aspectRatio": {
+          "type": "string",
+          "description": "Output aspect ratio preset (16:9, 9:16, 1:1, 4:5)",
+          "maxLength": 16
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Target duration in seconds (10 to 180)"
+        },
+        "quality": {
+          "type": "string",
+          "description": "Render quality preset (720p24, 1080p24, 1080p30, 1080p60)",
+          "maxLength": 24
+        },
+        "voiceMode": {
+          "type": "string",
+          "description": "Narration mode (auto or silent)",
+          "maxLength": 24
+        },
+        "providerName": {
+          "type": "string",
+          "description": "AI provider preset name",
+          "maxLength": 64
+        },
+        "modelId": {
+          "type": "string",
+          "description": "OpenAI-compatible LLM model identifier",
+          "maxLength": 140
+        },
+        "kieEnabled": {
+          "type": "boolean",
+          "description": "Whether Kie.ai media generation was enabled for this job"
+        },
+        "kieModelId": {
+          "type": "string",
+          "description": "Selected Kie.ai model identifier",
+          "maxLength": 140
+        },
+        "kieModelPrice": {
+          "type": "string",
+          "description": "Display unit price of selected Kie.ai model",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "description": "Job lifecycle status",
+          "maxLength": 32
+        },
+        "progress": {
+          "type": "number",
+          "description": "Completion percentage from 0 to 100"
+        },
+        "currentStage": {
+          "type": "string",
+          "description": "Current live pipeline stage label",
+          "maxLength": 180
+        },
+        "planSteps": {
+          "type": "array",
+          "description": "Live-renewing array of production plan steps with statuses"
+        },
+        "recentLogs": {
+          "type": "array",
+          "description": "Streaming production logs written by the backend runner"
+        },
+        "githubRunId": {
+          "type": "string",
+          "description": "GitHub Actions workflow run ID",
+          "maxLength": 64
+        },
+        "githubRunUrl": {
+          "type": "string",
+          "description": "Direct link to the GitHub Actions workflow run",
+          "maxLength": 300
+        },
+        "dispatchMode": {
+          "type": "string",
+          "description": "How the job was triggered (instant or queue)",
+          "maxLength": 24
+        },
+        "videoUrl": {
+          "type": "string",
+          "description": "Hugging Face hosted direct MP4 video URL",
+          "maxLength": 500
+        },
+        "downloadUrl": {
+          "type": "string",
+          "description": "Hugging Face download URL",
+          "maxLength": 500
+        },
+        "posterUrl": {
+          "type": "string",
+          "description": "Hugging Face hosted poster frame URL",
+          "maxLength": 500
+        },
+        "hfRepo": {
+          "type": "string",
+          "description": "Hugging Face dataset repository slug",
+          "maxLength": 140
+        },
+        "hfPath": {
+          "type": "string",
+          "description": "File path inside the Hugging Face dataset repository",
+          "maxLength": 260
+        },
+        "fileSizeBytes": {
+          "type": "number",
+          "description": "Rendered MP4 size in bytes"
+        },
+        "errorMessage": {
+          "type": "string",
+          "description": "Structured error detail if the job failed",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 creation timestamp",
+          "maxLength": 48
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 last update timestamp",
+          "maxLength": 48
+        },
+        "completedAt": {
+          "type": "string",
+          "description": "ISO-8601 completion timestamp",
+          "maxLength": 48
+        }
+      },
+      "required": [
+        "ownerId",
+        "mode",
+        "styleSlug",
+        "styleName",
+        "aspectRatio",
+        "durationSec",
+        "quality",
+        "voiceMode",
+        "providerName",
+        "modelId",
+        "status",
+        "progress",
+        "currentStage",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSettings": {
+      "title": "User Studio Preferences",
+      "description": "Non-secret per-user studio presets (never stores raw API keys).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID",
+          "maxLength": 128
+        },
+        "providerName": {
+          "type": "string",
+          "description": "Preferred OpenAI-compatible provider preset",
+          "maxLength": 64
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "OpenAI-compatible API base URL",
+          "maxLength": 256
+        },
+        "modelId": {
+          "type": "string",
+          "description": "Preferred LLM model ID",
+          "maxLength": 140
+        },
+        "kieSelectedModel": {
+          "type": "string",
+          "description": "Selected Kie.ai model ID",
+          "maxLength": 140
+        },
+        "kieAutoLowestPrice": {
+          "type": "boolean",
+          "description": "Whether to auto-select the lowest-priced Kie.ai model"
+        },
+        "kieModality": {
+          "type": "string",
+          "description": "Preferred Kie.ai model modality filter (image, video, audio, all)",
+          "maxLength": 24
+        },
+        "defaultAspectRatio": {
+          "type": "string",
+          "description": "Default aspect ratio",
+          "maxLength": 16
+        },
+        "defaultDurationSec": {
+          "type": "number",
+          "description": "Default video duration in seconds"
+        },
+        "defaultQuality": {
+          "type": "string",
+          "description": "Default render quality preset",
+          "maxLength": 24
+        },
+        "defaultStyleSlug": {
+          "type": "string",
+          "description": "Default Lemo-Opuscar style slug",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 timestamp of last settings update",
+          "maxLength": 48
+        }
+      },
+      "required": ["ownerId", "updatedAt"]
+    },
+    "JobSecret": {
+      "title": "Transient Runner Claim Payload",
+      "description": "Server-only transient secrets consumed once by the GitHub Actions OIDC runner and purged immediately. Zero client access.",
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "claimed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 48
+        }
+      },
+      "required": ["jobId", "ownerId", "claimed", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/jobs/{jobId}": {
+      "schema": "VideoJob",
+      "description": "User-owned video production jobs and live logs (server-written, owner-read)"
+    },
+    "/userSettings/{userId}": {
+      "schema": "UserSettings",
+      "description": "Non-secret per-user studio presets (owner read/write)"
+    },
+    "/jobSecrets/{jobId}": {
+      "schema": "JobSecret",
+      "description": "Server-only transient claim payload for GitHub Actions OIDC handoff (no client access)"
+    }
+  }
+}

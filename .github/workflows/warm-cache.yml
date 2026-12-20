@@ -1,0 +1,76 @@
+name: Warm Lemo-Opuscar Dependency Cache
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/warm-cache.yml'
+      - '.github/workflows/render-video.yml'
+
+env:
+  LEMO_OPUSCAR_HOME: /home/runner/lemo-opuscar
+
+jobs:
+  warm-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache FFmpeg 7 static build
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg7
+          key: opuscar-ffmpeg-7.1-linux-amd64-v1
+
+      - name: Download FFmpeg 7 if cache miss
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg7
+          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz" -o /tmp/ffmpeg7.tar.xz
+          tar -xf /tmp/ffmpeg7.tar.xz -C /tmp
+          cp /tmp/ffmpeg-n7.1-latest-linux64-gpl-7.1/bin/ffmpeg ~/ffmpeg7/ffmpeg
+          cp /tmp/ffmpeg-n7.1-latest-linux64-gpl-7.1/bin/ffprobe ~/ffmpeg7/ffprobe
+          chmod +x ~/ffmpeg7/ffmpeg ~/ffmpeg7/ffprobe
+
+      - name: Clone Lemo-Opuscar
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse --branch main https://github.com/lemomo-ai/lemo-opuscar.git "$LEMO_OPUSCAR_HOME"
+          cd "$LEMO_OPUSCAR_HOME"
+          git sparse-checkout set --no-cone '/*' '!/styles/*/demo/' '!/styleboard/' '!/docs/readme/' '!/docs/cover.jpg' '!/styles/*/poster.jpg' || true
+          sha256sum "$LEMO_OPUSCAR_HOME/package.json" "$LEMO_OPUSCAR_HOME/requirements.txt" > /tmp/lemo-deps.sha256
+
+      - name: Cache Lemo-Opuscar Node, Playwright, and Python venv
+        id: cache-lemo
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/lemo-opuscar/node_modules
+            /home/runner/lemo-opuscar/.venv
+            ~/.cache/ms-playwright
+            /home/runner/lemo-opuscar/core/tts
+          key: lemo-opuscar-deps-v2-${{ hashFiles('/tmp/lemo-deps.sha256') }}
+
+      - name: Pre-install all Lemo-Opuscar dependencies
+        if: steps.cache-lemo.outputs.cache-hit != 'true'
+        run: |
+          cd "$LEMO_OPUSCAR_HOME"
+          npm install --no-audit --no-fund --loglevel=error
+          touch node_modules/.lemo-ok
+          node node_modules/playwright-core/cli.js install chromium-headless-shell
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --quiet --upgrade pip
+          .venv/bin/python -m pip install --quiet -r requirements.txt huggingface_hub requests pillow numpy
+          touch .venv/.lemo-core-ok
+          echo "Cache warmed successfully!"
