@@ -99,15 +99,16 @@ export const PROVIDER_PRESETS = [
   {
     name: 'NVIDIA NIM',
     baseUrl: 'https://integrate.api.nvidia.com/v1',
-    defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
+    defaultModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
     models: [
-      'deepseek-ai/deepseek-v4.1-flash',
       'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'google/gemma-3-12b-it',
       'qwen/qwen4-35b-a3b',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
       'z-ai/glm-5.3-flash',
       'moonshotai/kimi-k3.1-pro',
-      'nvidia/nemotron-3-ultra-550b-a55b',
       'minimaxai/minimax-m3.1-flash',
+      'deepseek-ai/deepseek-v4.1-flash',
     ],
   },
   {

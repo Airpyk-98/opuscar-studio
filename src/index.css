@@ -1246,4 +1246,15 @@ button, input, textarea, select {
     flex-direction: column;
     align-items: flex-start;
   }
+  .field-label {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
+
+.log-msg,
+.alert-banner,
+.plan-step-detail {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }

@@ -190,6 +190,8 @@ def call_openai_compatible(
     messages: list[dict[str, str]],
     max_tokens: int = 4096,
     temperature: float = 0.45,
+    reporter: LiveReporter | None = None,
+    phase_label: str = "LLM",
 ) -> str:
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
@@ -215,6 +217,8 @@ def call_openai_compatible(
 
     last_err = None
     for attempt in range(2):
+        t_start = time.time()
+        last_hb = t_start
         try:
             r = requests.post(
                 url,
@@ -227,7 +231,7 @@ def call_openai_compatible(
                     "stream": True,
                 },
                 stream=True,
-                timeout=(30, 240),
+                timeout=(20, 60),
             )
             if r.status_code in (400, 401, 403, 404, 422):
                 body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
@@ -235,6 +239,8 @@ def call_openai_compatible(
             if r.status_code in (429, 500, 502, 503, 504):
                 body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
                 last_err = f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}"
+                if reporter:
+                    reporter.push(log_level="warn", log_message=f"{phase_label}: {last_err} — retrying once...")
                 time.sleep(3 * (attempt + 1))
                 continue
             r.raise_for_status()
@@ -246,6 +252,19 @@ def call_openai_compatible(
 
             if "text/event-stream" in ctype:
                 for raw_line in r.iter_lines(decode_unicode=True):
+                    now = time.time()
+                    if now - t_start > 180:
+                        raise RuntimeError(
+                            f"Model '{model_id}' exceeded 180s streaming limit ({sum(len(x) for x in content_parts)} output chars, "
+                            f"{sum(len(x) for x in reasoning_parts)} reasoning chars). Switch to a faster model in API & Keys."
+                        )
+                    if reporter and (now - last_hb) >= 15:
+                        last_hb = now
+                        c_len = sum(len(x) for x in content_parts)
+                        r_len = sum(len(x) for x in reasoning_parts)
+                        reporter.push(
+                            log_message=f"{phase_label} streaming from {model_id} ({int(now - t_start)}s): {c_len} output chars · {r_len} thinking chars..."
+                        )
                     if not raw_line:
                         continue
                     line = raw_line.strip()
@@ -285,16 +304,23 @@ def call_openai_compatible(
             if content_text:
                 return content_text
             if reasoning_text:
-                # Some NVIDIA NIM reasoning models emit final JSON/HTML inside reasoning_content when content is null
                 if ("{" in reasoning_text and "}" in reasoning_text) or "<html" in reasoning_text.lower() or "<canvas" in reasoning_text.lower():
                     return reasoning_text
             raise RuntimeError(
                 f"Model '{model_id}' returned empty content (finish_reason={finish_reason or 'unknown'}, "
                 f"reasoning_chars={len(reasoning_text)}, max_tokens={max_tokens}). "
-                "Try a faster non-reasoning model or increase token budget."
+                "Try a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it in API & Keys."
             )
         except RuntimeError:
             raise
+        except requests.exceptions.Timeout:
+            last_err = (
+                f"Provider stalled with no bytes for 60s on '{model_id}'. "
+                "This endpoint appears overloaded—try a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it in API & Keys."
+            )
+            if attempt == 0 and reporter:
+                reporter.push(log_level="warn", log_message=f"{phase_label}: no bytes received for 60s from {model_id}; retrying once...")
+            time.sleep(2)
         except Exception as exc:
             last_err = str(exc)
             time.sleep(2 * (attempt + 1))
@@ -562,12 +588,14 @@ def main():
                 model_id=model_id,
                 max_tokens=8192,
                 temperature=0.6,
+                reporter=reporter,
+                phase_label="Hermes Script Planner",
                 messages=[
                     {
                         "role": "system",
                         "content": (
                             "You are the Hermes Film Director Agent for the Lemo-Opuscar code-film engine. "
-                            "Return ONLY valid JSON with keys: "
+                            "Be concise and direct. Return ONLY valid JSON with keys: "
                             '{"title": string, "script": string, "image_prompts": [string, string]}. '
                             "Write punchy, visual, human-scale sentences with zero markdown or stage directions."
                         ),
@@ -624,8 +652,8 @@ def main():
             log_message="Writing deterministic window.render(t) composition & synchronized audio mixer...",
         )
 
-        # Scaffold timeline.json and mix.py (audio mixer)
-        write_fallback_film(
+        # Scaffold timeline.json (with pre-timed beats) and mix.py (audio mixer)
+        timeline_data = write_fallback_film(
             project_dir=project_dir,
             title=resolved_title,
             script=resolved_script,
@@ -634,6 +662,7 @@ def main():
             duration_sec=duration_sec,
             kie_images=[],
         )
+        beats_json = json.dumps(timeline_data.get("beats") or [])
 
         def write_host_index_html(kie_asset_paths: list[str]):
             kie_json = json.dumps(kie_asset_paths)
@@ -656,6 +685,7 @@ window.DUR = {duration_sec:.2f};
 window.TITLE = {json.dumps(resolved_title)};
 window.SCRIPT = {json.dumps(resolved_script)};
 window.STYLE_NAME = {json.dumps(style_name)};
+window.BEATS = {beats_json};
 window.KIE_URLS = {kie_json};
 window.KIE_IMAGES = [];
 window.canvas = document.getElementById('stage');
@@ -682,6 +712,20 @@ window.wrapText = function(c, text, maxW) {{
   }}
   if (line) lines.push(line);
   return lines;
+}};
+window.drawKieCard = function(c, idx, x, y, w, h, radius) {{
+  const img = window.KIE_IMAGES[idx];
+  if (!img || !img.complete || !img.naturalWidth) return false;
+  c.save();
+  c.beginPath();
+  c.roundRect(x, y, w, h, radius || 18);
+  c.clip();
+  const s = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+  const iw = img.naturalWidth * s;
+  const ih = img.naturalHeight * s;
+  c.drawImage(img, x + (w - iw) / 2, y + (h - ih) / 2, iw, ih);
+  c.restore();
+  return true;
 }};
 </script>
 <script src="film.js"></script>
@@ -724,24 +768,25 @@ if (window.KIE_URLS.length > 0) {{
         if sanitize_api_key(api_key):
             system_prompt = (
                 "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
-                "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~120–240 lines) defining:\n"
+                "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~110–210 lines) defining:\n"
                 "`window.render = function(t, ctx, W, H, DUR) { ... };`\n"
-                "ALREADY PROVIDED GLOBALLY (do NOT redeclare canvas/HTML): `ctx` (CanvasRenderingContext2D), `W`, `H`, `DUR`, "
-                "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.KIE_IMAGES` (array of loaded Image objects, optional), "
+                "ALREADY PROVIDED GLOBALLY (do NOT redeclare HTML/canvas): `ctx`, `W`, `H`, `DUR`, "
+                "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.BEATS` (array of {start, end, kind, headline, caption, metric}), "
+                "`window.KIE_IMAGES`, `window.drawKieCard(ctx, idx, x, y, w, h, r)`, "
                 "`mulberry32(seed)`, `clamp(v, lo, hi)`, `easeOutCubic(x)`, `easeInOutQuad(x)`, `wrapText(ctx, text, maxW)`.\n"
                 "RULES:\n"
                 "1. Purely deterministic function of `t` (seconds from 0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame.\n"
                 "2. Faithfully embody the Lemo-Opuscar STYLE.md color palette, typography, characters/illustrations, camera motion, and composition.\n"
-                "3. Show an opening title card, 4–6 rich animated visual scenes with bespoke Canvas 2D artwork matching the script, clean bottom-left subtitles synchronized to `t`, and a strong closing card.\n"
-                "4. If `window.KIE_IMAGES.length > 0`, subtly frame an illustration in one or two scenes with rounded clipping.\n"
-                "5. Keep code compact, clean, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
+                "3. Use `window.BEATS` to animate the opening title, distinct visual scenes with bespoke Canvas 2D artwork matching each beat, crisp bottom-left subtitles, and a closing card.\n"
+                "4. If `window.KIE_IMAGES.length > 0`, call `window.drawKieCard(ctx, idx, ...)` in 1–2 scenes.\n"
+                "5. Keep code compact, direct, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
             )
             user_prompt = (
                 f"STYLE: {style_name} ({style_slug})\n"
                 f"SIZE: {out_w}x{out_h} ({aspect_ratio}) · DURATION: {duration_sec:.1f}s\n"
                 f"TITLE: {resolved_title}\n"
                 f"SCRIPT:\n{resolved_script}\n\n"
-                f"STYLE.md GUIDE:\n{style_md[:2800]}\n\n"
+                f"STYLE.md GUIDE:\n{style_md[:2400]}\n\n"
                 "Write `film.js` implementing `window.render = function(t, ctx, W, H, DUR) { ... }` now."
             )
             raw_js_resp = call_openai_compatible(
@@ -750,6 +795,8 @@ if (window.KIE_URLS.length > 0) {{
                 model_id=model_id,
                 max_tokens=16384,
                 temperature=0.35,
+                reporter=reporter,
+                phase_label="Hermes Film Coder",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -770,27 +817,35 @@ if (window.KIE_URLS.length > 0) {{
 
         reporter.set_step("compose", "done", "Hermes film code ready")
 
-        # STEP 5: Verify style frames with Lemo-Opuscar still.mjs (with LLM self-repair if needed; no silent fallback!)
-        reporter.set_step("verify", "in_progress", "Capturing verification stills in headless Chromium")
+        # STEP 5: Fast syntax check + Lemo-Opuscar still.mjs check (with 1 LLM repair pass; no silent fallback!)
+        reporter.set_step("verify", "in_progress", "Checking film.js syntax & rendering verification stills")
         reporter.push(
             status="building",
             progress=50,
-            current_stage="Verifying rendered stills & checking for page errors",
-            log_message=f"Running Lemo-Opuscar still.mjs check at {size_flag}...",
+            current_stage="Verifying film.js syntax & rendered stills",
+            log_message=f"Validating film.js syntax and running Lemo-Opuscar still.mjs at {size_flag}...",
         )
 
         mid_t = round(duration_sec * 0.45, 2)
         end_t = round(max(1.0, duration_sec - 1.0), 2)
-        rc, still_out = run_cmd(
-            ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
-            cwd=LEMO_HOME,
-            timeout=180,
-        )
+
+        def verify_film_once() -> tuple[int, str]:
+            if (project_dir / "film.js").exists():
+                rc_syn, syn_out = run_cmd(["node", "--check", str(project_dir / "film.js")], cwd=LEMO_HOME, timeout=30)
+                if rc_syn != 0:
+                    return rc_syn, f"SyntaxError in film.js:\n{syn_out}"
+            return run_cmd(
+                ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
+                cwd=LEMO_HOME,
+                timeout=180,
+            )
+
+        rc, still_out = verify_film_once()
         if rc != 0:
             if sanitize_api_key(api_key) and (project_dir / "film.js").exists():
                 reporter.push(
                     log_level="warn",
-                    log_message="Still verification reported a JS error; asking Hermes Agent to repair film.js once...",
+                    log_message="Verification caught a JS error; asking Hermes Agent to repair film.js once...",
                 )
                 broken_js = (project_dir / "film.js").read_text(encoding="utf-8")
                 fix_resp = call_openai_compatible(
@@ -799,6 +854,8 @@ if (window.KIE_URLS.length > 0) {{
                     model_id=model_id,
                     max_tokens=16384,
                     temperature=0.2,
+                    reporter=reporter,
+                    phase_label="Hermes JS Repair",
                     messages=[
                         {"role": "system", "content": "Fix the JavaScript error in film.js defining `window.render = function(t, ctx, W, H, DUR)` and return ONLY the complete fixed JS in a ```js ... ``` block."},
                         {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN film.js:\n{broken_js[:14000]}"},
@@ -806,11 +863,7 @@ if (window.KIE_URLS.length > 0) {{
                 )
                 fixed_js = extract_code_block(fix_resp, "js")
                 (project_dir / "film.js").write_text(fixed_js, encoding="utf-8")
-                rc2, still_out2 = run_cmd(
-                    ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
-                    cwd=LEMO_HOME,
-                    timeout=180,
-                )
+                rc2, still_out2 = verify_film_once()
                 if rc2 != 0:
                     raise RuntimeError(f"Still verification failed after Hermes repair: {still_out2[-400:]}")
                 reporter.push(log_level="success", log_message="Hermes repaired film.js and stills passed cleanly!")
@@ -831,6 +884,17 @@ if (window.KIE_URLS.length > 0) {{
             )
             if kie_assets and (project_dir / "film.js").exists():
                 write_host_index_html(kie_assets)
+                rc_k, out_k = run_cmd(
+                    ["node", "core/render/still.mjs", str(project_dir), str(mid_t), "--size", size_flag],
+                    cwd=LEMO_HOME,
+                    timeout=120,
+                )
+                if rc_k != 0:
+                    reporter.push(
+                        log_level="warn",
+                        log_message=f"Post-Kie.ai frame check noted an error ({out_k[-180:].strip()}); rendering without Kie.ai overlay.",
+                    )
+                    write_host_index_html([])
 
         # Locate poster image generated by still.mjs
         poster_path = None
@@ -840,18 +904,27 @@ if (window.KIE_URLS.length > 0) {{
                 break
         reporter.set_step("verify", "done", "Stills passed zero-error check")
 
-        # STEP 6: Synthesize audio soundtrack
-        reporter.set_step("audio", "in_progress", "Generating synchronized procedural soundtrack")
+        # STEP 6: Synthesize audio soundtrack (or clean silent track for Visual Only mode)
+        voice_mode = (job.get("voiceMode") or "auto").strip()
+        reporter.set_step("audio", "in_progress", "Creating silent audio track" if voice_mode == "silent" else "Generating synchronized procedural soundtrack")
         reporter.push(
             status="rendering",
             progress=62,
-            current_stage="Synthesizing soundtrack & beat cues",
-            log_message="Running mix.py to synthesize soundtrack synchronized to timeline...",
+            current_stage="Preparing audio track" if voice_mode == "silent" else "Synthesizing soundtrack & beat cues",
+            log_message="Creating silent track for Visual Only mode..." if voice_mode == "silent" else "Running mix.py to synthesize soundtrack synchronized to timeline...",
         )
-        rc_a, out_a = run_cmd([str(LEMO_HOME / ".venv/bin/python"), str(project_dir / "mix.py")], cwd=LEMO_HOME, timeout=180)
+        if voice_mode == "silent":
+            (project_dir / "out").mkdir(parents=True, exist_ok=True)
+            rc_a, out_a = run_cmd(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", str(duration_sec), str(project_dir / "out/mix.wav")],
+                cwd=LEMO_HOME,
+                timeout=60,
+            )
+        else:
+            rc_a, out_a = run_cmd([str(LEMO_HOME / ".venv/bin/python"), str(project_dir / "mix.py")], cwd=LEMO_HOME, timeout=180)
         if rc_a != 0:
             raise RuntimeError(f"Audio synthesis failed: {out_a[-300:]}")
-        reporter.set_step("audio", "done", "mix.wav ready")
+        reporter.set_step("audio", "done", "Silent track ready" if voice_mode == "silent" else "mix.wav ready")
 
         # STEP 7: Render full frame sequence + mux with Lemo-Opuscar
         reporter.set_step("render", "in_progress", f"Rendering {size_flag} @ {fps}fps")

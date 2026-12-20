@@ -33,7 +33,8 @@ interface Props {
   onClearCredential: (which: 'apiKey' | 'kieApiKey' | 'githubToken') => Promise<void>;
   onSavePreferences: () => Promise<void>;
   onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
-  onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; switchedModel?: boolean; message?: string; error?: string }>;
+  onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; latencyMs?: number; message?: string; error?: string }>;
+  onFetchLiveModels: () => Promise<{ models?: string[]; error?: string }>;
   savingPrefs: boolean;
 }
 
@@ -51,14 +52,18 @@ export const SettingsPanel: React.FC<Props> = ({
   onSavePreferences,
   onVerifyKieKey,
   onVerifyLlmKey,
+  onFetchLiveModels,
   savingPrefs,
 }) => {
   const [kieChecking, setKieChecking] = useState(false);
   const [kieStatus, setKieStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [llmChecking, setLlmChecking] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [liveModels, setLiveModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
 
   const activePreset = PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0];
+  const displayedModels = liveModels.length > 0 ? liveModels : activePreset.models;
   const sortedKieModels = getSortedKieModels(settings.kieModality);
   const lowestModel = getLowestPriceKieModel(settings.kieModality);
   const hasAnyLlmKey = Boolean(apiKey.trim() || savedCreds.hasApiKey);
@@ -68,12 +73,31 @@ export const SettingsPanel: React.FC<Props> = ({
   const handleProviderChange = (name: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.name === name);
     if (!preset) return;
+    setLiveModels([]);
     onChangeSettings({
       ...settings,
       providerName: preset.name,
       baseUrl: preset.baseUrl,
       modelId: preset.defaultModel,
     });
+  };
+
+  const handleLoadModels = async () => {
+    setLoadingModels(true);
+    setLlmStatus(null);
+    try {
+      const res = await onFetchLiveModels();
+      if (res.models && res.models.length > 0) {
+        setLiveModels(res.models);
+        setLlmStatus({ ok: true, text: `Loaded ${res.models.length} live chat models from ${settings.providerName}.` });
+      } else {
+        setLlmStatus({ ok: false, text: res.error || 'No models returned by provider.' });
+      }
+    } catch (err) {
+      setLlmStatus({ ok: false, text: err instanceof Error ? err.message : 'Failed to load models.' });
+    } finally {
+      setLoadingModels(false);
+    }
   };
 
   const handleModalityChange = (mod: KieModality | 'all') => {
@@ -131,7 +155,7 @@ export const SettingsPanel: React.FC<Props> = ({
   };
 
   return (
-    <div style={{ maxWidth: 820, margin: '0 auto' }}>
+    <div style={{ maxWidth: 820, margin: '0 auto', width: '100%' }}>
       {/* AI Provider & Model Config */}
       <div className="ios-card">
         <div className="card-eyebrow">
@@ -178,8 +202,23 @@ export const SettingsPanel: React.FC<Props> = ({
 
           <div className="field-group">
             <label className="field-label" htmlFor="model-id-input">
-              Model ID
-              <span className="field-hint">Pick a live model or type any custom model slug</span>
+              <span>Model ID</span>
+              <button
+                type="button"
+                onClick={handleLoadModels}
+                disabled={loadingModels}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--blue)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                {loadingModels ? 'Loading live list...' : 'Load Live Models ↻'}
+              </button>
             </label>
             <input
               id="model-id-input"
@@ -189,9 +228,9 @@ export const SettingsPanel: React.FC<Props> = ({
               onChange={(e) => onChangeSettings({ ...settings, modelId: e.target.value })}
               placeholder="nvidia/nemotron-3.5-lightning-30b-a3b"
             />
-            {activePreset.models.length > 0 && (
-              <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0 }}>
-                {activePreset.models.map((m) => (
+            {displayedModels.length > 0 && (
+              <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0, maxHeight: 150, overflowY: 'auto' }}>
+                {displayedModels.map((m) => (
                   <button
                     key={m}
                     type="button"
@@ -210,14 +249,15 @@ export const SettingsPanel: React.FC<Props> = ({
               NVIDIA / OpenAI API Key
               <span className="field-hint">
                 {savedCreds.hasApiKey
-                  ? `Encrypted & saved on account (${savedCreds.apiKeyPreview})`
-                  : 'Encrypted & saved to your account when you Verify or Save'}
+                  ? `Encrypted & saved (${savedCreds.apiKeyPreview})`
+                  : 'Encrypted & saved to your account'}
               </span>
             </label>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, width: '100%' }}>
               <input
                 id="llm-api-key"
                 className="ios-input"
+                style={{ minWidth: 0, flex: 1 }}
                 type="password"
                 autoComplete="off"
                 value={apiKey}
@@ -280,14 +320,15 @@ export const SettingsPanel: React.FC<Props> = ({
             Kie.ai API Key
             <span className="field-hint">
               {savedCreds.hasKieApiKey
-                ? `Encrypted & saved on account (${savedCreds.kieApiKeyPreview})`
+                ? `Encrypted & saved (${savedCreds.kieApiKeyPreview})`
                 : 'Bearer key from kie.ai/api-key'}
             </span>
           </label>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, width: '100%' }}>
             <input
               id="kie-api-key"
               className="ios-input"
+              style={{ minWidth: 0, flex: 1 }}
               type="password"
               autoComplete="off"
               value={kieApiKey}
@@ -413,10 +454,11 @@ export const SettingsPanel: React.FC<Props> = ({
         <p style={{ margin: '0 0 12px', fontSize: 13.5, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
           Jobs automatically run via scheduled runner pickup without a token. Add a fine-grained GitHub token with <code>Actions: write</code> on <code>Airpyk-98/opuscar-studio</code> to trigger runs in under 2 seconds.
         </p>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, width: '100%' }}>
           <input
             id="github-pat-input"
             className="ios-input"
+            style={{ minWidth: 0, flex: 1 }}
             type="password"
             autoComplete="off"
             value={githubToken}

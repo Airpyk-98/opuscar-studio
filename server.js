@@ -330,11 +330,11 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
   }
 });
 
-// Verify NVIDIA NIM / OpenAI-compatible API key & model live (also saves verified key to account)
+// Verify NVIDIA NIM / OpenAI-compatible API key & model live (with latency measurement + 20s stall detection)
 app.post('/api/llm/check', verifyUser, async (req, res) => {
   const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
-  const modelId = String(req.body?.modelId || 'z-ai/glm-5.3-flash').trim();
+  const modelId = String(req.body?.modelId || 'nvidia/nemotron-3.5-lightning-30b-a3b').trim();
   const rawInput = cleanKeyInput(req.body?.apiKey);
   const apiKey = rawInput || saved.apiKey;
 
@@ -349,9 +349,11 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
   }
 
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+  const startedAt = Date.now();
   try {
     const resp = await fetch(endpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout(22000),
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
@@ -360,18 +362,24 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
       },
       body: JSON.stringify({
         model: modelId,
-        messages: [{ role: 'user', content: 'Say OK' }],
-        max_tokens: 16,
+        messages: [{ role: 'user', content: 'Reply OK' }],
+        max_tokens: 32,
       }),
     });
+    const latencyMs = Date.now() - startedAt;
     const text = await resp.text();
     if (resp.ok) {
       const updated = rawInput ? await saveAccountCredentials(req.user.uid, { apiKey: rawInput }) : saved;
+      const slowNote =
+        latencyMs > 10000
+          ? ' (Slow endpoint — consider nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it for faster renders.)'
+          : '';
       return res.json({
         valid: true,
         workingModel: modelId,
+        latencyMs,
         credentials: buildCredSummary(updated),
-        message: `Connected! Model "${modelId}" responded cleanly and your key is saved to your account.`,
+        message: `Connected in ${(latencyMs / 1000).toFixed(1)}s! "${modelId}" responded cleanly and your key is saved.${slowNote}`,
       });
     }
     return res.status(400).json({
@@ -379,10 +387,40 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
       error: `HTTP ${resp.status} for "${modelId}": ${text.slice(0, 260)}`,
     });
   } catch (err) {
+    const isTimeout = err?.name === 'TimeoutError' || String(err?.message || '').toLowerCase().includes('abort');
     return res.status(400).json({
       valid: false,
-      error: `Connection failed to ${endpoint}: ${err.message}`,
+      error: isTimeout
+        ? `Model "${modelId}" stalled for >22s without responding. This endpoint is overloaded right now — pick a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it.`
+        : `Connection failed to ${endpoint}: ${err.message}`,
     });
+  }
+});
+
+// Fetch live available chat models from user's configured OpenAI-compatible provider
+app.post('/api/llm/models', verifyUser, async (req, res) => {
+  const saved = await loadAccountCredentials(req.user.uid);
+  const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
+  const apiKey = cleanKeyInput(req.body?.apiKey) || saved.apiKey;
+  const modelsUrl = baseUrl.endsWith('/chat/completions')
+    ? baseUrl.replace(/\/chat\/completions$/, '/models')
+    : `${baseUrl}/models`;
+  try {
+    const headers = { Accept: 'application/json', 'User-Agent': 'OpuscarStudio/1.0' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const resp = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(12000) });
+    if (!resp.ok) {
+      return res.status(400).json({ error: `Provider /models returned HTTP ${resp.status}.` });
+    }
+    const data = await resp.json();
+    const skipRx = /embed|rerank|guard|clip|pii|translate|detector|whisper|tts|audio|image|flux|dall-e|moderation/i;
+    const list = (data.data || [])
+      .map((m) => String(m.id || ''))
+      .filter((id) => id && !skipRx.test(id))
+      .sort((a, b) => a.localeCompare(b));
+    return res.json({ models: list.slice(0, 80) });
+  } catch (err) {
+    return res.status(400).json({ error: `Could not fetch live models: ${err.message}` });
   }
 });
 

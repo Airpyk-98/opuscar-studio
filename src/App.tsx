@@ -61,7 +61,7 @@ const EMPTY_SAVED_CREDS: SavedAccountCredentials = {
 const DEFAULT_SETTINGS: UserStudioSettings = {
   providerName: 'NVIDIA NIM',
   baseUrl: 'https://integrate.api.nvidia.com/v1',
-  modelId: 'deepseek-ai/deepseek-v4.1-flash',
+  modelId: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   kieSelectedModel: getLowestPriceKieModel('image').id,
   kieAutoLowestPrice: true,
   kieModality: 'image',
@@ -473,6 +473,24 @@ export function App() {
       setApiKey('');
     }
     return data;
+  };
+
+  const handleFetchLiveModels = async () => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return { error: 'Please sign in first.' };
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/llm/models', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: settings.baseUrl,
+        apiKey: apiKey.trim(),
+      }),
+    });
+    return await res.json();
   };
 
   const handleSyncJob = async (jobId: string) => {
@@ -1005,6 +1023,7 @@ export function App() {
             onSavePreferences={handleSavePreferences}
             onVerifyKieKey={handleVerifyKieKey}
             onVerifyLlmKey={handleVerifyLlmKey}
+            onFetchLiveModels={handleFetchLiveModels}
             savingPrefs={savingPrefs}
           />
         )}
