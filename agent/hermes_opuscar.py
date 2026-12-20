@@ -175,6 +175,13 @@ def claim_job(app_url: str, job_id: str) -> dict[str, Any] | None:
     return data.get("job")
 
 
+def sanitize_api_key(raw: str) -> str:
+    key = (raw or "").strip().strip('"').strip("'")
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    return re.sub(r"\s+", "", key)
+
+
 def call_openai_compatible(
     *,
     base_url: str,
@@ -188,58 +195,58 @@ def call_openai_compatible(
     if not url.endswith("/chat/completions"):
         url = f"{url}/chat/completions"
 
+    clean_key = sanitize_api_key(api_key)
+    if not clean_key:
+        raise RuntimeError("No API key provided.")
+
+    if "integrate.api.nvidia.com" in url and not clean_key.startswith("nvapi-"):
+        prefix = clean_key[:6] + "..." if len(clean_key) >= 6 else "(short)"
+        raise RuntimeError(
+            f"Provider is set to NVIDIA NIM (integrate.api.nvidia.com), which requires an 'nvapi-...' key from build.nvidia.com, "
+            f"but the supplied key starts with '{prefix}'. Check your key or switch Provider Preset in API & Keys."
+        )
+
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {clean_key}",
         "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "OpuscarStudio/1.0",
     }
-    models_to_try = [model_id]
-    # Automatic contingency if NVIDIA NIM retired/renamed a DeepSeek slug
-    if "integrate.api.nvidia.com" in url:
-        nvidia_live_fallbacks = [
-            "nvidia/deepseek-v4.1-flash",
-            "deepseek-ai/deepseek-v4.1-flash",
-            "moonshotai/kimi-k3.1-pro",
-            "qwen/qwen4-35b-a3b",
-            "z-ai/glm-5.3-flash",
-            "nvidia/nemotron-3-ultra-550b-a55b",
-            "minimaxai/minimax-m3.1-flash",
-        ]
-        for fb in nvidia_live_fallbacks:
-            if fb not in models_to_try:
-                models_to_try.append(fb)
 
     last_err = None
-    for candidate_model in models_to_try:
-        for attempt in range(2):
-            try:
-                r = requests.post(
-                    url,
-                    headers=headers,
-                    json={
-                        "model": candidate_model,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "max_tokens": max_tokens,
-                    },
-                    timeout=120,
-                )
-                if r.status_code in (404, 422):
-                    last_err = f"Model {candidate_model} HTTP {r.status_code}: {r.text[:200]}"
-                    break
-                if r.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-                    time.sleep(3 * (attempt + 1))
-                    continue
-                r.raise_for_status()
-                data = r.json()
-                content = data["choices"][0]["message"]["content"]
-                if content:
-                    return content.strip()
-            except Exception as exc:
-                last_err = str(exc)
-                time.sleep(2 * (attempt + 1))
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": model_id,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                },
+                timeout=120,
+            )
+            body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
+            if r.status_code in (400, 401, 403, 404, 422):
+                raise RuntimeError(f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}")
+            if r.status_code in (429, 500, 502, 503, 504):
+                last_err = f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}"
+                time.sleep(3 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            content = data["choices"][0]["message"]["content"]
+            if content:
+                return content.strip()
+            raise RuntimeError(f"Model '{model_id}' returned an empty response.")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last_err = str(exc)
+            time.sleep(2 * (attempt + 1))
 
-    raise RuntimeError(f"LLM request failed across models {models_to_try}: {last_err}")
+    raise RuntimeError(f"LLM request failed for '{model_id}': {last_err}")
 
 
 def extract_json_block(text: str) -> dict[str, Any]:
@@ -472,6 +479,11 @@ def main():
         resolved_script = input_script
         kie_prompts: list[str] = []
 
+        if mode in ("ai_auto", "title_only") and not sanitize_api_key(api_key):
+            raise RuntimeError(
+                f"Mode '{mode}' requires a valid AI API key. Add and verify your key in API & Keys before running."
+            )
+
         if api_key and mode in ("ai_auto", "title_only"):
             word_target = max(25, int(duration_sec * 2.2))
             if mode == "ai_auto":
@@ -486,52 +498,44 @@ def main():
                     f"crisp {duration_sec:.0f}-second narration script (~{word_target} words) crafted for the Lemo-Opuscar '{style_name}' style."
                 )
 
-            try:
-                plan_raw = call_openai_compatible(
-                    base_url=base_url,
-                    api_key=api_key,
-                    model_id=model_id,
-                    max_tokens=1600,
-                    temperature=0.6,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are the Hermes Film Director Agent for the Lemo-Opuscar code-film engine. "
-                                "Return ONLY valid JSON with keys: "
-                                '{"title": string, "script": string, "image_prompts": [string, string]}. '
-                                "Write punchy, visual, human-scale sentences with zero markdown or stage directions."
-                            ),
-                        },
-                        {"role": "user", "content": user_brief},
-                    ],
-                )
-                plan_obj = extract_json_block(plan_raw)
-                if mode == "ai_auto" and plan_obj.get("title"):
-                    resolved_title = str(plan_obj["title"]).strip()[:200]
-                if plan_obj.get("script"):
-                    resolved_script = str(plan_obj["script"]).strip()
-                if isinstance(plan_obj.get("image_prompts"), list):
-                    kie_prompts = [str(p).strip() for p in plan_obj["image_prompts"] if str(p).strip()][:2]
-                reporter.push(
-                    log_level="success",
-                    log_message=f"Hermes Agent generated script ({len(resolved_script.split())} words) for \"{resolved_title}\"",
-                    extra={"resolvedTitle": resolved_title, "resolvedScript": resolved_script},
-                )
-            except Exception as exc:
-                reporter.push(
-                    log_level="warn",
-                    log_message=f"LLM planning encountered an error ({exc}); engaging deterministic script planner contingency.",
-                )
+            plan_raw = call_openai_compatible(
+                base_url=base_url,
+                api_key=api_key,
+                model_id=model_id,
+                max_tokens=1600,
+                temperature=0.6,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are the Hermes Film Director Agent for the Lemo-Opuscar code-film engine. "
+                            "Return ONLY valid JSON with keys: "
+                            '{"title": string, "script": string, "image_prompts": [string, string]}. '
+                            "Write punchy, visual, human-scale sentences with zero markdown or stage directions."
+                        ),
+                    },
+                    {"role": "user", "content": user_brief},
+                ],
+            )
+            plan_obj = extract_json_block(plan_raw)
+            if mode == "ai_auto" and plan_obj.get("title"):
+                resolved_title = str(plan_obj["title"]).strip()[:200]
+            if plan_obj.get("script"):
+                resolved_script = str(plan_obj["script"]).strip()
+            if isinstance(plan_obj.get("image_prompts"), list):
+                kie_prompts = [str(p).strip() for p in plan_obj["image_prompts"] if str(p).strip()][:2]
+            if not resolved_script:
+                raise RuntimeError("Hermes Agent returned an empty script. Stopping before spending media credits.")
+            reporter.push(
+                log_level="success",
+                log_message=f"Hermes Agent generated script ({len(resolved_script.split())} words) for \"{resolved_title}\"",
+                extra={"resolvedTitle": resolved_title, "resolvedScript": resolved_script},
+            )
 
         if not resolved_title:
             resolved_title = input_prompt[:80] if input_prompt else f"{style_name} Short Film"
         if not resolved_script:
-            resolved_script = (
-                f"{resolved_title}. Look closely at how small forces shape the world around us. "
-                f"Step by step, separate pieces align into a single unmistakable pattern. "
-                f"When every detail moves in rhythm, complexity turns into clarity."
-            )
+            raise RuntimeError("No script was provided or generated. Stopping job.")
         if not kie_prompts:
             kie_prompts = [
                 f"{style_name} editorial illustration for '{resolved_title}', clean composition, bold focal subject",
@@ -553,28 +557,16 @@ def main():
             shutil.rmtree(project_dir)
         project_dir.mkdir(parents=True, exist_ok=True)
 
-        # Optional Kie.ai image asset generation
-        kie_assets: list[str] = []
-        if kie_enabled:
-            kie_assets = generate_kie_images(
-                kie_api_key=kie_api_key,
-                kie_model=kie_model,
-                prompts=kie_prompts,
-                aspect_ratio=aspect_ratio,
-                out_dir=project_dir / "assets",
-                reporter=reporter,
-            )
-
-        # STEP 4: Author Lemo-Opuscar Film Code (Hermes Agent Phase 2 + Contingency)
+        # STEP 4: Author Lemo-Opuscar Film Code BEFORE spending Kie.ai credits!
         reporter.set_step("compose", "in_progress", f"Authoring {style_name} HTML5 render(t) film")
         reporter.push(
             status="building",
-            progress=44,
+            progress=42,
             current_stage=f"Hermes Agent authoring {style_name} film code",
             log_message="Writing deterministic window.render(t) composition & synchronized audio mixer...",
         )
 
-        # Always scaffold deterministic fallback first (also provides mix.py and timeline.json!)
+        # Scaffold timeline.json and mix.py (audio mixer)
         write_fallback_film(
             project_dir=project_dir,
             title=resolved_title,
@@ -582,76 +574,65 @@ def main():
             style_slug=style_slug,
             style_name=style_name,
             duration_sec=duration_sec,
-            kie_images=kie_assets,
+            kie_images=[],
         )
-        fallback_html = (project_dir / "index.html").read_text(encoding="utf-8")
 
-        agent_authored_ok = False
-        if api_key:
-            try:
-                system_prompt = (
-                    "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
-                    "Generate a SINGLE self-contained HTML5 file (`index.html`) that renders a cinematic, motion-designed "
-                    "Canvas 2D animation matching the exact Lemo-Opuscar STYLE.md specification provided. "
-                    "MANDATORY TECHNICAL CONTRACT:\n"
-                    f"1. Set `window.DUR = {duration_sec:.2f};` and `window.READY = true;` once initialized.\n"
-                    "2. Define `window.render = function(t) { ... };` which deterministically draws the ENTIRE frame at time `t` seconds onto a full-viewport `<canvas>` sized to `window.innerWidth` x `window.innerHeight`.\n"
-                    "3. NEVER use Date.now(), Math.random() unseeded, setInterval, or requestAnimationFrame for scene state—every visual position/opacity/animation MUST be a pure function of `t`.\n"
-                    "4. Do NOT reference any external CDN scripts, external fonts, or missing local files (draw everything procedurally in Canvas 2D with clean system sans/serif/mono fonts).\n"
-                    "5. Show the title cleanly in the opening, animate rich style-accurate bespoke illustrations/diagrams/characters throughout the body synchronized to the script captions at the bottom, and end cleanly.\n"
-                    "6. Return ONLY the complete HTML document inside a single ```html ... ``` code block."
+        if sanitize_api_key(api_key):
+            system_prompt = (
+                "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
+                "Generate a SINGLE self-contained HTML5 file (`index.html`) that renders a cinematic, motion-designed "
+                "Canvas 2D animation matching the exact Lemo-Opuscar STYLE.md specification provided. "
+                "MANDATORY TECHNICAL CONTRACT:\n"
+                f"1. Set `window.DUR = {duration_sec:.2f};` and `window.READY = true;` once initialized.\n"
+                "2. Define `window.render = function(t) { ... };` which deterministically draws the ENTIRE frame at time `t` seconds onto a full-viewport `<canvas>` sized to `window.innerWidth` x `window.innerHeight`.\n"
+                "3. NEVER use Date.now(), Math.random() unseeded, setInterval, or requestAnimationFrame for scene state—every visual position/opacity/animation MUST be a pure function of `t`.\n"
+                "4. Do NOT reference any external CDN scripts, external fonts, or missing local files (draw everything procedurally in Canvas 2D with clean system sans/serif/mono fonts).\n"
+                "5. Show the title cleanly in the opening, animate rich style-accurate bespoke illustrations/diagrams/characters throughout the body synchronized to the script captions at the bottom, and end cleanly.\n"
+                "6. Return ONLY the complete HTML document inside a single ```html ... ``` code block."
+            )
+            user_prompt = (
+                f"STYLE NAME: {style_name} ({style_slug})\n"
+                f"RESOLUTION: {out_w}x{out_h} ({aspect_ratio})\n"
+                f"DURATION: {duration_sec:.1f} seconds\n"
+                f"TITLE: {resolved_title}\n"
+                f"SCRIPT:\n{resolved_script}\n\n"
+                f"STYLE GUIDE EXCERPT:\n{style_md[:3800]}\n\n"
+                "Write the complete, bug-free, museum-grade self-contained `index.html` now."
+            )
+            raw_html_resp = call_openai_compatible(
+                base_url=base_url,
+                api_key=api_key,
+                model_id=model_id,
+                max_tokens=7500,
+                temperature=0.35,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+            candidate_html = extract_code_block(raw_html_resp, "html")
+            if not (
+                "<canvas" in candidate_html.lower()
+                and "window.render" in candidate_html
+                and "window.dur" in candidate_html.lower()
+                and "window.ready" in candidate_html.lower()
+            ):
+                raise RuntimeError(
+                    f"Hermes Agent output from '{model_id}' missed required Lemo-Opuscar hooks (canvas, window.DUR, window.render, window.READY). Stopping before rendering or spending media credits."
                 )
-                user_prompt = (
-                    f"STYLE NAME: {style_name} ({style_slug})\n"
-                    f"RESOLUTION: {out_w}x{out_h} ({aspect_ratio})\n"
-                    f"DURATION: {duration_sec:.1f} seconds\n"
-                    f"TITLE: {resolved_title}\n"
-                    f"SCRIPT:\n{resolved_script}\n\n"
-                    f"STYLE GUIDE EXCERPT:\n{style_md[:3800]}\n\n"
-                    "Write the complete, bug-free, museum-grade self-contained `index.html` now."
-                )
-                raw_html_resp = call_openai_compatible(
-                    base_url=base_url,
-                    api_key=api_key,
-                    model_id=model_id,
-                    max_tokens=7500,
-                    temperature=0.35,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                )
-                candidate_html = extract_code_block(raw_html_resp, "html")
-                if (
-                    "<canvas" in candidate_html.lower()
-                    and "window.render" in candidate_html
-                    and "window.dur" in candidate_html.lower()
-                    and "window.ready" in candidate_html.lower()
-                ):
-                    (project_dir / "index.html").write_text(candidate_html, encoding="utf-8")
-                    agent_authored_ok = True
-                    reporter.push(
-                        log_level="success",
-                        log_message=f"Hermes Agent authored custom {style_name} index.html ({len(candidate_html)} bytes).",
-                    )
-                else:
-                    reporter.push(
-                        log_level="warn",
-                        log_message="Model output missed required Lemo-Opuscar hooks; using verified style-aware studio engine.",
-                    )
-            except Exception as exc:
-                reporter.push(
-                    log_level="warn",
-                    log_message=f"LLM film authoring failed ({exc}); seamlessly using verified style-aware studio engine.",
-                )
+            (project_dir / "index.html").write_text(candidate_html, encoding="utf-8")
+            reporter.push(
+                log_level="success",
+                log_message=f"Hermes Agent authored custom {style_name} index.html ({len(candidate_html)} bytes).",
+            )
 
-        reporter.set_step("compose", "done", "Custom AI film code ready" if agent_authored_ok else "Studio style engine ready")
+        reporter.set_step("compose", "done", "Hermes film code ready")
 
-        # STEP 5: Verify style frames with Lemo-Opuscar still.mjs (with auto-repair contingency!)
+        # STEP 5: Verify style frames with Lemo-Opuscar still.mjs (with LLM self-repair if needed; no silent fallback!)
         reporter.set_step("verify", "in_progress", "Capturing verification stills in headless Chromium")
         reporter.push(
             status="building",
-            progress=54,
+            progress=50,
             current_stage="Verifying rendered stills & checking for page errors",
             log_message=f"Running Lemo-Opuscar still.mjs check at {size_flag}...",
         )
@@ -664,21 +645,48 @@ def main():
             timeout=180,
         )
         if rc != 0:
-            reporter.push(
-                log_level="warn",
-                log_message=f"Initial still verification failed ({still_out[-260:].strip()}). Activating deterministic fallback composition...",
-            )
-            (project_dir / "index.html").write_text(fallback_html, encoding="utf-8")
-            rc2, still_out2 = run_cmd(
-                ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
-                cwd=LEMO_HOME,
-                timeout=180,
-            )
-            if rc2 != 0:
-                raise RuntimeError(f"Still verification failed even on fallback: {still_out2[-400:]}")
-            reporter.push(log_level="success", log_message="Fallback composition verified with zero page errors!")
+            if sanitize_api_key(api_key):
+                reporter.push(
+                    log_level="warn",
+                    log_message=f"Still verification reported an error; asking Hermes Agent to fix index.html once...",
+                )
+                broken_html = (project_dir / "index.html").read_text(encoding="utf-8")
+                fix_resp = call_openai_compatible(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model_id=model_id,
+                    max_tokens=7500,
+                    temperature=0.2,
+                    messages=[
+                        {"role": "system", "content": "Fix the JavaScript/HTML error in this Lemo-Opuscar index.html and return ONLY the complete fixed HTML in a ```html ... ``` block."},
+                        {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN HTML:\n{broken_html[:14000]}"},
+                    ],
+                )
+                fixed_html = extract_code_block(fix_resp, "html")
+                (project_dir / "index.html").write_text(fixed_html, encoding="utf-8")
+                rc2, still_out2 = run_cmd(
+                    ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
+                    cwd=LEMO_HOME,
+                    timeout=180,
+                )
+                if rc2 != 0:
+                    raise RuntimeError(f"Still verification failed after Hermes repair: {still_out2[-400:]}")
+                reporter.push(log_level="success", log_message="Hermes repaired index.html and stills passed cleanly!")
+            else:
+                raise RuntimeError(f"Still verification failed: {still_out[-400:]}")
         else:
             reporter.push(log_level="success", log_message="All verification stills passed cleanly with zero page errors.")
+
+        # Optional Kie.ai media generation — ONLY runs after Hermes planning, authoring, and verification all succeeded!
+        if kie_enabled:
+            generate_kie_images(
+                kie_api_key=kie_api_key,
+                kie_model=kie_model,
+                prompts=kie_prompts,
+                aspect_ratio=aspect_ratio,
+                out_dir=project_dir / "assets",
+                reporter=reporter,
+            )
 
         # Locate poster image generated by still.mjs
         poster_path = None

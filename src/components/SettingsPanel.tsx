@@ -27,6 +27,7 @@ interface Props {
   onChangeGithubToken: (val: string) => void;
   onSavePreferences: () => Promise<void>;
   onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
+  onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; switchedModel?: boolean; message?: string; error?: string }>;
   savingPrefs: boolean;
 }
 
@@ -41,10 +42,13 @@ export const SettingsPanel: React.FC<Props> = ({
   onChangeGithubToken,
   onSavePreferences,
   onVerifyKieKey,
+  onVerifyLlmKey,
   savingPrefs,
 }) => {
   const [kieChecking, setKieChecking] = useState(false);
   const [kieStatus, setKieStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [llmChecking, setLlmChecking] = useState(false);
+  const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activePreset = PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0];
   const sortedKieModels = getSortedKieModels(settings.kieModality);
@@ -98,6 +102,26 @@ export const SettingsPanel: React.FC<Props> = ({
     }
   };
 
+  const handleVerifyLlm = async () => {
+    setLlmChecking(true);
+    setLlmStatus(null);
+    try {
+      const res = await onVerifyLlmKey();
+      if (res.valid) {
+        if (res.switchedModel && res.workingModel) {
+          onChangeSettings({ ...settings, modelId: res.workingModel });
+        }
+        setLlmStatus({ ok: true, text: res.message || 'API key verified!' });
+      } else {
+        setLlmStatus({ ok: false, text: res.error || 'Key verification failed.' });
+      }
+    } catch (err) {
+      setLlmStatus({ ok: false, text: err instanceof Error ? err.message : 'Verification error' });
+    } finally {
+      setLlmChecking(false);
+    }
+  };
+
   return (
     <div style={{ maxWidth: 820, margin: '0 auto' }}>
       {/* AI Provider & DeepSeek V4.1 Config */}
@@ -145,7 +169,7 @@ export const SettingsPanel: React.FC<Props> = ({
           <div className="field-group">
             <label className="field-label" htmlFor="model-id-input">
               Model ID
-              <span className="field-hint">Default: DeepSeek V4.1 latest</span>
+              <span className="field-hint">Pick a live model or type any custom model slug</span>
             </label>
             <input
               id="model-id-input"
@@ -153,7 +177,7 @@ export const SettingsPanel: React.FC<Props> = ({
               type="text"
               value={settings.modelId}
               onChange={(e) => onChangeSettings({ ...settings, modelId: e.target.value })}
-              placeholder="deepseek-ai/deepseek-v4.1-flash"
+              placeholder="qwen/qwen4-35b-a3b"
             />
             {activePreset.models.length > 0 && (
               <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0 }}>
@@ -176,15 +200,32 @@ export const SettingsPanel: React.FC<Props> = ({
               NVIDIA / OpenAI API Key
               <span className="field-hint">Kept on this device only · purged after runner claim</span>
             </label>
-            <input
-              id="llm-api-key"
-              className="ios-input"
-              type="password"
-              autoComplete="off"
-              value={apiKey}
-              onChange={(e) => onChangeApiKey(e.target.value)}
-              placeholder="nvapi-... or sk-..."
-            />
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                id="llm-api-key"
+                className="ios-input"
+                type="password"
+                autoComplete="off"
+                value={apiKey}
+                onChange={(e) => onChangeApiKey(e.target.value)}
+                placeholder="nvapi-... or sk-..."
+              />
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={handleVerifyLlm}
+                disabled={!apiKey.trim() || llmChecking}
+                style={{ flex: '0 0 auto' }}
+              >
+                {llmChecking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
+                Verify
+              </button>
+            </div>
+            {llmStatus && (
+              <div className={`alert-banner ${llmStatus.ok ? 'success' : 'error'}`} style={{ marginTop: 8, marginBottom: 0 }}>
+                <span>{llmStatus.text}</span>
+              </div>
+            )}
           </div>
         </div>
       </div>

@@ -206,6 +206,60 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
   }
 });
 
+// Verify NVIDIA NIM / OpenAI-compatible API key & model live (key is never stored)
+app.post('/api/llm/check', verifyUser, async (req, res) => {
+  const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
+  const modelId = String(req.body?.modelId || 'z-ai/glm-5.3-flash').trim();
+  let apiKey = String(req.body?.apiKey || '').trim().replace(/^["']|["']$/g, '');
+  if (apiKey.toLowerCase().startsWith('bearer ')) apiKey = apiKey.slice(7).trim();
+  apiKey = apiKey.replace(/\s+/g, '');
+
+  if (!apiKey || apiKey.length < 8) {
+    return res.status(400).json({ valid: false, error: 'Please enter an API key first.' });
+  }
+  if (baseUrl.includes('integrate.api.nvidia.com') && !apiKey.startsWith('nvapi-')) {
+    return res.status(400).json({
+      valid: false,
+      error: `NVIDIA NIM keys start with "nvapi-". Your key starts with "${apiKey.slice(0, 6)}...". Switch Provider Preset if this is an OpenAI, DeepSeek, or OpenRouter key.`,
+    });
+  }
+
+  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'OpuscarStudio/1.0',
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{ role: 'user', content: 'Say OK' }],
+        max_tokens: 5,
+      }),
+    });
+    const text = await resp.text();
+    if (resp.ok) {
+      return res.json({
+        valid: true,
+        workingModel: modelId,
+        message: `Connected! Model "${modelId}" responded cleanly.`,
+      });
+    }
+    return res.status(400).json({
+      valid: false,
+      error: `HTTP ${resp.status} for "${modelId}": ${text.slice(0, 260)}`,
+    });
+  } catch (err) {
+    return res.status(400).json({
+      valid: false,
+      error: `Connection failed to ${endpoint}: ${err.message}`,
+    });
+  }
+});
+
 // Create job in Firestore + dispatch GitHub Actions workflow
 app.post('/api/jobs/run', verifyUser, async (req, res) => {
   try {

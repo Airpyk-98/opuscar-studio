@@ -99,11 +99,11 @@ export function App() {
   const [quality, setQuality] = useState<VideoQuality>('1080p24');
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('auto');
 
-  // Settings & On-Device Session Keys (keys stay strictly in sessionStorage)
+  // Settings & On-Device Keys (stay strictly on this device, never saved in Firestore)
   const [settings, setSettings] = useState<UserStudioSettings>(DEFAULT_SETTINGS);
-  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('opuscar_llm_key') || '');
-  const [kieApiKey, setKieApiKey] = useState(() => sessionStorage.getItem('opuscar_kie_key') || '');
-  const [githubToken, setGithubToken] = useState(() => sessionStorage.getItem('opuscar_gh_key') || '');
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('opuscar_llm_key') || '');
+  const [kieApiKey, setKieApiKey] = useState(() => localStorage.getItem('opuscar_kie_key') || '');
+  const [githubToken, setGithubToken] = useState(() => localStorage.getItem('opuscar_gh_key') || '');
   const [savingPrefs, setSavingPrefs] = useState(false);
 
   // Realtime Jobs from Firestore
@@ -117,15 +117,15 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    sessionStorage.setItem('opuscar_llm_key', apiKey);
+    localStorage.setItem('opuscar_llm_key', apiKey);
   }, [apiKey]);
 
   useEffect(() => {
-    sessionStorage.setItem('opuscar_kie_key', kieApiKey);
+    localStorage.setItem('opuscar_kie_key', kieApiKey);
   }, [kieApiKey]);
 
   useEffect(() => {
-    sessionStorage.setItem('opuscar_gh_key', githubToken);
+    localStorage.setItem('opuscar_gh_key', githubToken);
   }, [githubToken]);
 
   // Auth & Scoped Firestore Listeners
@@ -246,6 +246,14 @@ export function App() {
 
   const handleRunProduction = async () => {
     setBanner(null);
+    if (mode !== 'title_and_script' && !apiKey.trim()) {
+      setBanner({
+        type: 'error',
+        text: 'AI Full Auto and Title Only require an AI API key. Add and verify your key under API & Keys first.',
+      });
+      setTab('settings');
+      return;
+    }
     if (mode === 'title_only' && !inputTitle.trim()) {
       setBanner({ type: 'error', text: 'Please enter a video title for Title Only mode.' });
       return;
@@ -353,6 +361,25 @@ export function App() {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ kieApiKey: kieApiKey.trim() }),
+    });
+    return await res.json();
+  };
+
+  const handleVerifyLlmKey = async () => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return { valid: false, error: 'Please sign in first.' };
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/llm/check', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: settings.baseUrl,
+        modelId: settings.modelId,
+        apiKey: apiKey.trim(),
+      }),
     });
     return await res.json();
   };
@@ -882,6 +909,7 @@ export function App() {
             onChangeGithubToken={setGithubToken}
             onSavePreferences={handleSavePreferences}
             onVerifyKieKey={handleVerifyKieKey}
+            onVerifyLlmKey={handleVerifyLlmKey}
             savingPrefs={savingPrefs}
           />
         )}
