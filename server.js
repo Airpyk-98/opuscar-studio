@@ -30,6 +30,59 @@ const githubJwks = createRemoteJWKSet(
 
 const app = express();
 app.set('trust proxy', true);
+
+// Same-origin reverse proxy for Firebase Auth handler & SDK helpers (official Firebase pattern)
+// Prevents ERR_CONNECTION_REFUSED on mobile ISPs/networks that block *.firebaseapp.com
+const FIREBASE_AUTH_ORIGIN = `https://${firebaseConfig.authDomain}`;
+app.use(['/__/auth', '/__/firebase'], express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
+  try {
+    const targetUrl = `${FIREBASE_AUTH_ORIGIN}${req.originalUrl}`;
+    const fwdHeaders = {};
+    for (const key of ['accept', 'accept-language', 'content-type', 'cookie', 'user-agent']) {
+      if (req.headers[key]) fwdHeaders[key] = req.headers[key];
+    }
+    const init = {
+      method: req.method,
+      headers: fwdHeaders,
+      redirect: 'manual',
+    };
+    if (!['GET', 'HEAD'].includes(req.method) && req.body && req.body.length > 0) {
+      init.body = req.body;
+    }
+    const upstream = await fetch(targetUrl, init);
+    res.status(upstream.status);
+    const skipHeaders = new Set([
+      'content-encoding',
+      'content-length',
+      'transfer-encoding',
+      'connection',
+      'keep-alive',
+      'strict-transport-security',
+    ]);
+    upstream.headers.forEach((value, key) => {
+      if (!skipHeaders.has(key.toLowerCase())) {
+        res.setHeader(key, value);
+      }
+    });
+    const setCookies = typeof upstream.headers.getSetCookie === 'function'
+      ? upstream.headers.getSetCookie()
+      : [];
+    if (setCookies.length > 0) {
+      res.setHeader('set-cookie', setCookies);
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return res.send(buf);
+  } catch (err) {
+    console.error('Firebase auth proxy error:', err.message);
+    return res.status(502).send('Authentication proxy temporarily unavailable.');
+  }
+});
+
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
+
 app.use(express.json({ limit: '2mb' }));
 
 function nowIso() {
