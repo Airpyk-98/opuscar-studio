@@ -312,11 +312,16 @@ def extract_json_block(text: str) -> dict[str, Any]:
     raise ValueError("No valid JSON object found in model output")
 
 
-def extract_code_block(text: str, lang: str = "html") -> str:
-    m = re.search(rf"```(?:{lang})?\s*(.*?)\s*```", text, flags=re.S | re.I)
+def extract_code_block(text: str, lang: str = "js") -> str:
+    # Closed fenced block matching requested language or generic fence
+    m = re.search(rf"```(?:{lang}|javascript|html)?\s*\n(.*?)```", text, flags=re.S | re.I)
     if m:
         return m.group(1).strip()
-    if "<!doctype" in text.lower() or "<html" in text.lower():
+    # Unclosed fenced block (e.g. if model hit max_tokens right near the end)
+    m_open = re.search(rf"```(?:{lang}|javascript|html)?\s*\n(.*)$", text, flags=re.S | re.I)
+    if m_open:
+        return m_open.group(1).strip()
+    if lang == "html" and ("<!doctype" in text.lower() or "<html" in text.lower()):
         idx = text.lower().find("<!doctype")
         if idx == -1:
             idx = text.lower().find("<html")
@@ -630,29 +635,116 @@ def main():
             kie_images=[],
         )
 
+        def write_host_index_html(kie_asset_paths: list[str]):
+            kie_json = json.dumps(kie_asset_paths)
+            host_html = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{resolved_title}</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ width: 100%; height: 100%; overflow: hidden; background: #111; }}
+  canvas {{ display: block; width: 100vw; height: 100vh; }}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+window.DUR = {duration_sec:.2f};
+window.TITLE = {json.dumps(resolved_title)};
+window.SCRIPT = {json.dumps(resolved_script)};
+window.STYLE_NAME = {json.dumps(style_name)};
+window.KIE_URLS = {kie_json};
+window.KIE_IMAGES = [];
+window.canvas = document.getElementById('stage');
+window.ctx = window.canvas.getContext('2d');
+window.mulberry32 = function(a) {{
+  return function() {{
+    let t = a += 0x6D2B79F5;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }};
+}};
+window.clamp = function(v, lo, hi) {{ return Math.max(lo, Math.min(hi, v)); }};
+window.easeOutCubic = function(x) {{ return 1 - Math.pow(1 - window.clamp(x, 0, 1), 3); }};
+window.easeInOutQuad = function(x) {{ x = window.clamp(x, 0, 1); return x < 0.5 ? 2*x*x : 1 - Math.pow(-2*x+2, 2)/2; }};
+window.wrapText = function(c, text, maxW) {{
+  const words = String(text || '').split(/\\s+/).filter(Boolean);
+  const lines = [];
+  let line = '';
+  for (const w of words) {{
+    const test = line ? line + ' ' + w : w;
+    if (c.measureText(test).width > maxW && line) {{ lines.push(line); line = w; }}
+    else {{ line = test; }}
+  }}
+  if (line) lines.push(line);
+  return lines;
+}};
+</script>
+<script src="film.js"></script>
+<script>
+if (typeof render === 'function' && typeof window.render !== 'function') {{
+  window.render = render;
+}}
+const _origRender = window.render;
+window.render = function(t) {{
+  const W = window.innerWidth || {out_w};
+  const H = window.innerHeight || {out_h};
+  const dpr = window.devicePixelRatio || 1;
+  if (window.canvas.width !== Math.round(W * dpr) || window.canvas.height !== Math.round(H * dpr)) {{
+    window.canvas.width = Math.round(W * dpr);
+    window.canvas.height = Math.round(H * dpr);
+  }}
+  window.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (typeof _origRender === 'function') {{
+    _origRender(t, window.ctx, W, H, window.DUR);
+  }}
+}};
+if (window.KIE_URLS.length > 0) {{
+  let done = 0;
+  window.KIE_URLS.forEach(src => {{
+    const img = new Image();
+    img.onload = img.onerror = () => {{ done++; if (done >= window.KIE_URLS.length) window.READY = true; }};
+    img.src = src;
+    window.KIE_IMAGES.push(img);
+  }});
+  setTimeout(() => {{ window.READY = true; }}, 4000);
+}} else {{
+  window.READY = true;
+}}
+</script>
+</body>
+</html>
+"""
+            (project_dir / "index.html").write_text(host_html, encoding="utf-8")
+
         if sanitize_api_key(api_key):
             system_prompt = (
                 "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
-                "Generate a SINGLE self-contained HTML5 file (`index.html`) that renders a cinematic, motion-designed "
-                "Canvas 2D animation matching the exact Lemo-Opuscar STYLE.md specification provided. "
-                "MANDATORY TECHNICAL CONTRACT:\n"
-                f"1. Set `window.DUR = {duration_sec:.2f};` and `window.READY = true;` once initialized.\n"
-                "2. Define `window.render = function(t) { ... };` which deterministically draws the ENTIRE frame at time `t` seconds onto a full-viewport `<canvas>` sized to `window.innerWidth` x `window.innerHeight`.\n"
-                "3. NEVER use Date.now(), Math.random() unseeded, setInterval, or requestAnimationFrame for scene state—every visual position/opacity/animation MUST be a pure function of `t`.\n"
-                "4. Do NOT reference any external CDN scripts, external fonts, or missing local files (draw everything procedurally in Canvas 2D with clean system sans/serif/mono fonts).\n"
-                "5. Show the title cleanly in the opening, animate rich style-accurate bespoke illustrations/diagrams/characters throughout the body synchronized to the script captions at the bottom, and end cleanly.\n"
-                "6. Return ONLY the complete HTML document inside a single ```html ... ``` code block."
+                "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~120–240 lines) defining:\n"
+                "`window.render = function(t, ctx, W, H, DUR) { ... };`\n"
+                "ALREADY PROVIDED GLOBALLY (do NOT redeclare canvas/HTML): `ctx` (CanvasRenderingContext2D), `W`, `H`, `DUR`, "
+                "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.KIE_IMAGES` (array of loaded Image objects, optional), "
+                "`mulberry32(seed)`, `clamp(v, lo, hi)`, `easeOutCubic(x)`, `easeInOutQuad(x)`, `wrapText(ctx, text, maxW)`.\n"
+                "RULES:\n"
+                "1. Purely deterministic function of `t` (seconds from 0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame.\n"
+                "2. Faithfully embody the Lemo-Opuscar STYLE.md color palette, typography, characters/illustrations, camera motion, and composition.\n"
+                "3. Show an opening title card, 4–6 rich animated visual scenes with bespoke Canvas 2D artwork matching the script, clean bottom-left subtitles synchronized to `t`, and a strong closing card.\n"
+                "4. If `window.KIE_IMAGES.length > 0`, subtly frame an illustration in one or two scenes with rounded clipping.\n"
+                "5. Keep code compact, clean, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
             )
             user_prompt = (
-                f"STYLE NAME: {style_name} ({style_slug})\n"
-                f"RESOLUTION: {out_w}x{out_h} ({aspect_ratio})\n"
-                f"DURATION: {duration_sec:.1f} seconds\n"
+                f"STYLE: {style_name} ({style_slug})\n"
+                f"SIZE: {out_w}x{out_h} ({aspect_ratio}) · DURATION: {duration_sec:.1f}s\n"
                 f"TITLE: {resolved_title}\n"
                 f"SCRIPT:\n{resolved_script}\n\n"
-                f"STYLE GUIDE EXCERPT:\n{style_md[:3800]}\n\n"
-                "Write the complete, bug-free, museum-grade self-contained `index.html` now."
+                f"STYLE.md GUIDE:\n{style_md[:2800]}\n\n"
+                "Write `film.js` implementing `window.render = function(t, ctx, W, H, DUR) { ... }` now."
             )
-            raw_html_resp = call_openai_compatible(
+            raw_js_resp = call_openai_compatible(
                 base_url=base_url,
                 api_key=api_key,
                 model_id=model_id,
@@ -663,20 +755,17 @@ def main():
                     {"role": "user", "content": user_prompt},
                 ],
             )
-            candidate_html = extract_code_block(raw_html_resp, "html")
-            if not (
-                "<canvas" in candidate_html.lower()
-                and "window.render" in candidate_html
-                and "window.dur" in candidate_html.lower()
-                and "window.ready" in candidate_html.lower()
-            ):
+            candidate_js = extract_code_block(raw_js_resp, "js")
+            if not ("render" in candidate_js and ("function" in candidate_js or "=>" in candidate_js)):
                 raise RuntimeError(
-                    f"Hermes Agent output from '{model_id}' missed required Lemo-Opuscar hooks (canvas, window.DUR, window.render, window.READY). Stopping before rendering or spending media credits."
+                    f"Hermes Agent output from '{model_id}' did not define a render(t) function ({len(candidate_js)} chars). "
+                    "Stopping before rendering or spending media credits."
                 )
-            (project_dir / "index.html").write_text(candidate_html, encoding="utf-8")
+            (project_dir / "film.js").write_text(candidate_js, encoding="utf-8")
+            write_host_index_html([])
             reporter.push(
                 log_level="success",
-                log_message=f"Hermes Agent authored custom {style_name} index.html ({len(candidate_html)} bytes).",
+                log_message=f"Hermes Agent authored custom {style_name} film.js ({len(candidate_js)} bytes).",
             )
 
         reporter.set_step("compose", "done", "Hermes film code ready")
@@ -698,12 +787,12 @@ def main():
             timeout=180,
         )
         if rc != 0:
-            if sanitize_api_key(api_key):
+            if sanitize_api_key(api_key) and (project_dir / "film.js").exists():
                 reporter.push(
                     log_level="warn",
-                    log_message=f"Still verification reported an error; asking Hermes Agent to fix index.html once...",
+                    log_message="Still verification reported a JS error; asking Hermes Agent to repair film.js once...",
                 )
-                broken_html = (project_dir / "index.html").read_text(encoding="utf-8")
+                broken_js = (project_dir / "film.js").read_text(encoding="utf-8")
                 fix_resp = call_openai_compatible(
                     base_url=base_url,
                     api_key=api_key,
@@ -711,12 +800,12 @@ def main():
                     max_tokens=16384,
                     temperature=0.2,
                     messages=[
-                        {"role": "system", "content": "Fix the JavaScript/HTML error in this Lemo-Opuscar index.html and return ONLY the complete fixed HTML in a ```html ... ``` block."},
-                        {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN HTML:\n{broken_html[:14000]}"},
+                        {"role": "system", "content": "Fix the JavaScript error in film.js defining `window.render = function(t, ctx, W, H, DUR)` and return ONLY the complete fixed JS in a ```js ... ``` block."},
+                        {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN film.js:\n{broken_js[:14000]}"},
                     ],
                 )
-                fixed_html = extract_code_block(fix_resp, "html")
-                (project_dir / "index.html").write_text(fixed_html, encoding="utf-8")
+                fixed_js = extract_code_block(fix_resp, "js")
+                (project_dir / "film.js").write_text(fixed_js, encoding="utf-8")
                 rc2, still_out2 = run_cmd(
                     ["node", "core/render/still.mjs", str(project_dir), "0.8", str(mid_t), str(end_t), "--size", size_flag],
                     cwd=LEMO_HOME,
@@ -724,7 +813,7 @@ def main():
                 )
                 if rc2 != 0:
                     raise RuntimeError(f"Still verification failed after Hermes repair: {still_out2[-400:]}")
-                reporter.push(log_level="success", log_message="Hermes repaired index.html and stills passed cleanly!")
+                reporter.push(log_level="success", log_message="Hermes repaired film.js and stills passed cleanly!")
             else:
                 raise RuntimeError(f"Still verification failed: {still_out[-400:]}")
         else:
@@ -732,7 +821,7 @@ def main():
 
         # Optional Kie.ai media generation — ONLY runs after Hermes planning, authoring, and verification all succeeded!
         if kie_enabled:
-            generate_kie_images(
+            kie_assets = generate_kie_images(
                 kie_api_key=kie_api_key,
                 kie_model=kie_model,
                 prompts=kie_prompts,
@@ -740,6 +829,8 @@ def main():
                 out_dir=project_dir / "assets",
                 reporter=reporter,
             )
+            if kie_assets and (project_dir / "film.js").exists():
+                write_host_index_html(kie_assets)
 
         # Locate poster image generated by still.mjs
         poster_path = None

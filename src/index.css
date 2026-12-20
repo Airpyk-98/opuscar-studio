@@ -59,6 +59,9 @@
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -74,6 +77,9 @@ button, input, textarea, select {
 
 .app-shell {
   min-height: 100vh;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   display: flex;
   flex-direction: column;
   padding-bottom: 92px;
@@ -1158,9 +1164,21 @@ button, input, textarea, select {
   to { transform: rotate(360deg); }
 }
 
+.studio-grid > *,
+.monitor-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ios-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
 @media (max-width: 900px) {
   .studio-grid, .monitor-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
   .desktop-nav {
     display: none;
@@ -1173,5 +1191,59 @@ button, input, textarea, select {
   }
   .avatar-trigger {
     padding: 3px;
+  }
+}
+
+@media (max-width: 640px) {
+  .ios-header-inner {
+    padding: 10px 14px;
+    gap: 10px;
+  }
+  .brand-sub {
+    display: none;
+  }
+  .main-container {
+    padding: 16px 14px 36px;
+  }
+  .page-hero {
+    margin-bottom: 16px;
+  }
+  .page-hero h1 {
+    font-size: 25px;
+  }
+  .page-hero p {
+    font-size: 13.5px;
+  }
+  .ios-card {
+    padding: 16px 14px;
+    border-radius: 20px;
+  }
+  .seg-btn {
+    padding: 8px 6px;
+    font-size: 12px;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .styles-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    max-height: 290px;
+  }
+  .style-tile {
+    padding: 10px;
+  }
+  .aspect-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .quality-grid {
+    grid-template-columns: 1fr;
+  }
+  .live-pill-bar {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .alert-banner {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
