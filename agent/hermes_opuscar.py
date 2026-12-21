@@ -215,24 +215,41 @@ def call_openai_compatible(
         "User-Agent": "OpuscarStudio/1.0",
     }
 
+    is_nvidia = "integrate.api.nvidia.com" in url
+    model_lower = model_id.lower()
+    use_disable_thinking = is_nvidia and any(
+        k in model_lower for k in ("nemotron-3.5", "nemotron-3-", "qwen", "glm-5", "kimi", "deepseek")
+    )
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if use_disable_thinking:
+        # NVIDIA NIM reasoning models (e.g. Nemotron 3.5 Lightning / Super VL) default to unbounded
+        # internal thinking and can burn 30k+ reasoning chars before emitting JSON/JS. Per NVIDIA NIM
+        # docs, disabling thinking directs 100% of max_tokens and speed straight to structured output.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
     last_err = None
-    for attempt in range(2):
+    for attempt in range(3):
         t_start = time.time()
         last_hb = t_start
         try:
             r = requests.post(
                 url,
                 headers=headers,
-                json={
-                    "model": model_id,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "stream": True,
-                },
+                json=payload,
                 stream=True,
                 timeout=(20, 60),
             )
+            if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                payload.pop("chat_template_kwargs", None)
+                if reporter:
+                    reporter.push(log_message=f"{phase_label}: model '{model_id}' ignored chat_template_kwargs; retrying standard payload...")
+                continue
             if r.status_code in (400, 401, 403, 404, 422):
                 body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
                 raise RuntimeError(f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}")
@@ -253,9 +270,9 @@ def call_openai_compatible(
             if "text/event-stream" in ctype:
                 for raw_line in r.iter_lines(decode_unicode=True):
                     now = time.time()
-                    if now - t_start > 180:
+                    if now - t_start > 240:
                         raise RuntimeError(
-                            f"Model '{model_id}' exceeded 180s streaming limit ({sum(len(x) for x in content_parts)} output chars, "
+                            f"Model '{model_id}' exceeded 240s streaming limit ({sum(len(x) for x in content_parts)} output chars, "
                             f"{sum(len(x) for x in reasoning_parts)} reasoning chars). Switch to a faster model in API & Keys."
                         )
                     if reporter and (now - last_hb) >= 15:
@@ -286,8 +303,9 @@ def call_openai_compatible(
                     delta = c0.get("delta") or {}
                     if delta.get("content"):
                         content_parts.append(str(delta["content"]))
-                    if delta.get("reasoning_content"):
-                        reasoning_parts.append(str(delta["reasoning_content"]))
+                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                    if r_chunk:
+                        reasoning_parts.append(str(r_chunk))
             else:
                 data = r.json()
                 c0 = (data.get("choices") or [{}])[0]
@@ -295,8 +313,9 @@ def call_openai_compatible(
                 msg = c0.get("message") or {}
                 if msg.get("content"):
                     content_parts.append(str(msg["content"]))
-                if msg.get("reasoning_content"):
-                    reasoning_parts.append(str(msg["reasoning_content"]))
+                r_msg = msg.get("reasoning_content") or msg.get("reasoning")
+                if r_msg:
+                    reasoning_parts.append(str(r_msg))
 
             content_text = "".join(content_parts).strip()
             reasoning_text = "".join(reasoning_parts).strip()
