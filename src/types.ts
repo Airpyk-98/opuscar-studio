@@ -37,7 +37,12 @@ export interface VideoJob {
   quality: VideoQuality;
   voiceMode: VoiceMode;
   providerName: string;
+  baseUrl?: string;
   modelId: string;
+  checkpointStage?: string;
+  checkpointKiePrompts?: string[];
+  checkpointFilmJs?: string;
+  checkpointKieUrls?: string[];
   kieEnabled?: boolean;
   kieModelId?: string;
   kieModelPrice?: string;

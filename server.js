@@ -774,6 +774,7 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
       quality,
       voiceMode,
       providerName,
+      baseUrl,
       modelId,
       kieEnabled: kieEnabled && Boolean(kieApiKey),
       kieModelId: kieEnabled ? kieModelId : '',
@@ -948,6 +949,211 @@ app.post('/api/jobs/:jobId/sync', verifyUser, async (req, res) => {
   }
 });
 
+// Retry / Resume a failed or queued job from its last saved checkpoint
+app.post('/api/jobs/:jobId/retry', verifyUser, async (req, res) => {
+  try {
+    const jobId = String(req.params.jobId || '').trim();
+    const jobRef = adminDb.collection('jobs').doc(jobId);
+    const snap = await jobRef.get();
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+    const job = snap.data();
+    if (job.ownerId !== req.user.uid) {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+    if (job.status === 'completed') {
+      return res.status(400).json({ error: 'This production is already completed.' });
+    }
+    if (['initializing', 'planning', 'building', 'rendering', 'uploading'].includes(job.status)) {
+      return res.status(400).json({
+        error: `Job is currently "${job.status}". Tap Sync first if the GitHub Actions runner already exited.`,
+      });
+    }
+
+    // Resolve provider baseUrl (prefer stored job.baseUrl, fall back to providerName/modelId or userSettings)
+    let baseUrl = String(req.body?.baseUrl || job.baseUrl || '').trim();
+    const modelId = String(req.body?.modelId || job.modelId || 'nvidia/nemotron-3.5-lightning-30b-a3b').trim();
+    if (!baseUrl) {
+      const pname = String(job.providerName || '').toLowerCase();
+      if (pname.includes('kie') || modelId === 'deepseek-v4-1-flash' || modelId === 'kimi-k3') {
+        baseUrl = 'https://api.kie.ai/openai/v1/responses';
+      } else if (pname.includes('openrouter')) {
+        baseUrl = 'https://openrouter.ai/api/v1';
+      } else if (pname.includes('openai')) {
+        baseUrl = 'https://api.openai.com/v1';
+      } else if (pname.includes('deepseek')) {
+        baseUrl = 'https://api.deepseek.com/v1';
+      } else {
+        const setSnap = await adminDb.collection('userSettings').doc(req.user.uid).get();
+        baseUrl = (setSnap.exists && setSnap.data()?.baseUrl) || 'https://integrate.api.nvidia.com/v1';
+      }
+    }
+
+    const accountCreds = await loadAccountCredentials(req.user.uid);
+    const apiKey = resolveProviderApiKey(baseUrl, cleanKeyInput(req.body?.apiKey), accountCreds);
+    const kieApiKey = cleanKeyInput(req.body?.kieApiKey) || accountCreds.kieApiKey;
+    const githubToken = cleanKeyInput(req.body?.githubToken) || accountCreds.githubToken;
+
+    const hasKieCheckpoint = Array.isArray(job.checkpointKieUrls) && job.checkpointKieUrls.length > 0;
+    const hasFilmCheckpoint = Boolean(String(job.checkpointFilmJs || '').trim());
+    const hasScriptCheckpoint = Boolean(
+      String(job.resolvedScript || '').trim() &&
+        (job.checkpointStage || ['ai_auto', 'title_only'].includes(job.mode))
+    );
+
+    const needsLlm = !hasFilmCheckpoint && job.mode !== 'title_and_script';
+    if (needsLlm && !apiKey) {
+      return res.status(400).json({
+        error: 'An AI API key is required to resume this stage. Add and verify your key under API & Keys first.',
+      });
+    }
+    if (needsLlm) {
+      if (baseUrl.includes('integrate.api.nvidia.com') && !apiKey.startsWith('nvapi-')) {
+        return res.status(400).json({
+          error: `NVIDIA NIM requires an "nvapi-..." key. Update your key under API & Keys before resuming.`,
+        });
+      }
+      const preflight = await probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs: 15000 });
+      if (!preflight.ok) {
+        return res.status(400).json({
+          error: `Pre-flight check stopped before resuming runner: ${preflight.error}`,
+        });
+      }
+    }
+
+    const resumeLabel = hasKieCheckpoint
+      ? 'Audio & Render (skipping LLM + Kie.ai)'
+      : hasFilmCheckpoint
+      ? 'Media & Render (skipping LLM)'
+      : hasScriptCheckpoint
+      ? 'Film Coding (keeping saved script)'
+      : 'Script Planning';
+    const resumeProgress = hasKieCheckpoint ? 60 : hasFilmCheckpoint ? 54 : hasScriptCheckpoint ? 34 : 4;
+
+    const ts = nowIso();
+    const appOrigin = getBaseOrigin(req);
+
+    // Refresh transient secrets for the resumed runner claim
+    await adminDb.collection('jobSecrets').doc(jobId).set({
+      jobId,
+      ownerId: req.user.uid,
+      baseUrl,
+      apiKey,
+      kieApiKey: job.kieEnabled ? kieApiKey : '',
+      claimed: false,
+      createdAt: ts,
+    });
+
+    // Preserve completed planSteps and reset failed/in_progress steps to pending
+    const existingSteps = Array.isArray(job.planSteps) && job.planSteps.length > 0
+      ? job.planSteps.map((s) =>
+          s.status === 'done'
+            ? s
+            : { ...s, status: 'pending', detail: s.id === 'init' ? 'Resuming production runner' : '', updatedAt: ts }
+        )
+      : initialPlanSteps('queue');
+
+    const logs = Array.isArray(job.recentLogs) ? job.recentLogs.slice(-76) : [];
+    logs.push({
+      ts,
+      level: 'info',
+      stage: 'retry',
+      message: `Resuming from checkpoint: ${resumeLabel} (${modelId})...`,
+    });
+
+    await jobRef.update({
+      status: 'queued',
+      progress: resumeProgress,
+      baseUrl,
+      modelId,
+      currentStage: `Resuming from ${resumeLabel}`,
+      errorMessage: '',
+      planSteps: existingSteps,
+      recentLogs: logs,
+      updatedAt: ts,
+    });
+
+    let dispatchMode = 'queue';
+    let dispatchError = '';
+    if (githubToken) {
+      try {
+        const ghRes = await fetch(
+          `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${githubToken}`,
+              Accept: 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'Content-Type': 'application/json',
+              'User-Agent': 'opuscar-studio',
+            },
+            body: JSON.stringify({
+              ref: 'main',
+              inputs: {
+                job_id: jobId,
+                app_url: appOrigin,
+              },
+            }),
+          }
+        );
+        if (ghRes.status === 204 || ghRes.ok) {
+          dispatchMode = 'instant';
+          const ts2 = nowIso();
+          logs.push({
+            ts: ts2,
+            level: 'success',
+            stage: 'dispatched',
+            message: `Resumed on GitHub Actions instantly (${resumeLabel})! Runner is starting up...`,
+          });
+          await jobRef.update({
+            status: 'dispatched',
+            progress: Math.max(8, resumeProgress),
+            dispatchMode: 'instant',
+            currentStage: `Dispatched resume · ${resumeLabel}`,
+            recentLogs: logs.slice(-80),
+            updatedAt: ts2,
+          });
+        } else {
+          const errText = await ghRes.text();
+          dispatchError = `GitHub dispatch returned ${ghRes.status}: ${errText.slice(0, 180)}`;
+        }
+      } catch (err) {
+        dispatchError = `Instant dispatch error: ${err.message}`;
+      }
+    }
+
+    if (dispatchMode === 'queue') {
+      const ts2 = nowIso();
+      logs.push({
+        ts: ts2,
+        level: dispatchError ? 'warn' : 'info',
+        stage: 'queued',
+        message: dispatchError
+          ? `${dispatchError} — queued for automatic pickup.`
+          : 'Queued for automatic GitHub Actions runner pickup (verify a GitHub PAT in API & Keys for instant <2s starts).',
+      });
+      await jobRef.update({
+        dispatchMode: 'queue',
+        recentLogs: logs.slice(-80),
+        updatedAt: ts2,
+      });
+    }
+
+    return res.json({
+      jobId,
+      resumedFrom: resumeLabel,
+      status: dispatchMode === 'instant' ? 'dispatched' : 'queued',
+      dispatchMode,
+      dispatchError: dispatchError || undefined,
+    });
+  } catch (err) {
+    console.error('Error retrying job:', err);
+    return res.status(500).json({ error: err.message || 'Failed to retry job.' });
+  }
+});
+
 // Delete a user's job
 app.delete('/api/jobs/:jobId', verifyUser, async (req, res) => {
   try {
@@ -1022,6 +1228,12 @@ async function performClaim(jobId, githubRunId, githubRunUrl) {
     inputTitle: job.inputTitle,
     inputScript: job.inputScript,
     inputPrompt: job.inputPrompt,
+    resolvedTitle: job.resolvedTitle || '',
+    resolvedScript: job.resolvedScript || '',
+    checkpointStage: job.checkpointStage || '',
+    checkpointKiePrompts: Array.isArray(job.checkpointKiePrompts) ? job.checkpointKiePrompts : [],
+    checkpointFilmJs: job.checkpointFilmJs || '',
+    checkpointKieUrls: Array.isArray(job.checkpointKieUrls) ? job.checkpointKieUrls : [],
     styleSlug: job.styleSlug,
     styleName: job.styleName,
     aspectRatio: job.aspectRatio,
@@ -1032,7 +1244,7 @@ async function performClaim(jobId, githubRunId, githubRunUrl) {
     modelId: job.modelId,
     kieEnabled: job.kieEnabled,
     kieModelId: job.kieModelId,
-    baseUrl: sec.baseUrl || 'https://integrate.api.nvidia.com/v1',
+    baseUrl: sec.baseUrl || job.baseUrl || 'https://integrate.api.nvidia.com/v1',
     apiKey: sec.apiKey || '',
     kieApiKey: sec.kieApiKey || '',
   };
@@ -1092,6 +1304,10 @@ app.post('/api/runner/update', verifyGithubOidc, async (req, res) => {
       'planSteps',
       'resolvedTitle',
       'resolvedScript',
+      'checkpointStage',
+      'checkpointKiePrompts',
+      'checkpointFilmJs',
+      'checkpointKieUrls',
       'githubRunId',
       'githubRunUrl',
       'videoUrl',

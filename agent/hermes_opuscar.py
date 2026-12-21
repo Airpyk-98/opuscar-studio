@@ -300,7 +300,7 @@ def call_openai_compatible(
                 headers=headers,
                 json=payload,
                 stream=True,
-                timeout=(20, 60),
+                timeout=(20, 120),
             )
             if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
                 payload.pop("chat_template_kwargs", None)
@@ -331,17 +331,19 @@ def call_openai_compatible(
             if "text/event-stream" in ctype:
                 for raw_line in r.iter_lines(decode_unicode=True):
                     now = time.time()
-                    if now - t_start > 240:
+                    elapsed = now - t_start
+                    if elapsed > 3600:
                         raise RuntimeError(
-                            f"Model '{model_id}' exceeded 240s streaming limit ({sum(len(x) for x in content_parts)} output chars, "
-                            f"{sum(len(x) for x in reasoning_parts)} reasoning chars). Switch to a faster model in API & Keys."
+                            f"Model '{model_id}' exceeded 1-hour (3600s) streaming limit ({sum(len(x) for x in content_parts)} output chars, "
+                            f"{sum(len(x) for x in reasoning_parts)} reasoning chars)."
                         )
-                    if reporter and (now - last_hb) >= 15:
+                    hb_interval = 15 if elapsed < 120 else 30
+                    if reporter and (now - last_hb) >= hb_interval:
                         last_hb = now
                         c_len = sum(len(x) for x in content_parts)
                         r_len = sum(len(x) for x in reasoning_parts)
                         reporter.push(
-                            log_message=f"{phase_label} streaming from {model_id} ({int(now - t_start)}s): {c_len} output chars · {r_len} thinking chars..."
+                            log_message=f"{phase_label} streaming from {model_id} ({int(elapsed)}s): {c_len} output chars · {r_len} thinking chars..."
                         )
                     if not raw_line:
                         continue
@@ -494,11 +496,12 @@ def generate_kie_images(
     aspect_ratio: str,
     out_dir: Path,
     reporter: LiveReporter,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     if not kie_api_key or not prompts:
-        return []
+        return [], []
     out_dir.mkdir(parents=True, exist_ok=True)
     saved_rel: list[str] = []
+    remote_urls: list[str] = []
     headers = {"Authorization": f"Bearer {kie_api_key}", "Content-Type": "application/json"}
 
     for idx, prompt in enumerate(prompts[:2], start=1):
@@ -524,7 +527,7 @@ def generate_kie_images(
                     log_level="warn",
                     log_message=f"Kie.ai createTask returned {create_r.status_code}; falling back to procedural Lemo-Opuscar visuals.",
                 )
-                return saved_rel
+                return saved_rel, remote_urls
             cj = create_r.json()
             task_id = (cj.get("data") or {}).get("taskId") or cj.get("taskId")
             if not task_id:
@@ -558,9 +561,29 @@ def generate_kie_images(
                     fname = f"kie_{idx}.png"
                     (out_dir / fname).write_bytes(ir.content)
                     saved_rel.append(f"assets/{fname}")
+                    remote_urls.append(img_url)
                     reporter.push(log_level="success", log_message=f"Saved Kie.ai asset {fname}")
         except Exception as exc:
             reporter.push(log_level="warn", log_message=f"Kie.ai asset {idx} skipped ({exc}); continuing with procedural artwork.")
+    return saved_rel, remote_urls
+
+
+def download_cached_kie_images(urls: list[str], out_dir: Path, reporter: LiveReporter) -> list[str]:
+    if not urls:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved_rel: list[str] = []
+    for idx, img_url in enumerate(urls[:2], start=1):
+        try:
+            ir = requests.get(img_url, timeout=30)
+            if ir.status_code == 200 and ir.content:
+                fname = f"kie_{idx}.png"
+                (out_dir / fname).write_bytes(ir.content)
+                saved_rel.append(f"assets/{fname}")
+        except Exception as exc:
+            reporter.push(log_level="warn", log_message=f"Cached Kie.ai asset {idx} re-download skipped ({exc}).")
+    if saved_rel:
+        reporter.push(log_level="success", log_message=f"Restored {len(saved_rel)} Kie.ai image asset(s) from checkpoint (0 extra credits spent).")
     return saved_rel
 
 
@@ -681,91 +704,131 @@ def main():
         style_md = style_md_path.read_text(encoding="utf-8")[:5500] if style_md_path.exists() else f"Style: {style_name} ({style_slug})"
         reporter.set_step("skill", "done", f"Loaded {style_slug}/STYLE.md")
 
-        # STEP 3: Plan Title & Script (Hermes Agent Phase 1)
-        reporter.set_step("script", "in_progress", f"Mode: {mode} · Model: {model_id}")
-        reporter.push(
-            status="planning",
-            progress=24,
-            current_stage="Planning title, script & scene beats",
-            log_message=f"Hermes Agent starting creative planning in '{mode}' mode using {model_id}",
-        )
+        # STEP 3: Plan Title & Script (Hermes Agent Phase 1 — supports checkpoint resume!)
+        saved_ckpt_stage = (job.get("checkpointStage") or "").strip()
+        saved_resolved_title = (job.get("resolvedTitle") or "").strip()
+        saved_resolved_script = (job.get("resolvedScript") or "").strip()
+        saved_kie_prompts = job.get("checkpointKiePrompts") if isinstance(job.get("checkpointKiePrompts"), list) else []
+        saved_film_js = (job.get("checkpointFilmJs") or "").strip()
+        saved_kie_urls = job.get("checkpointKieUrls") if isinstance(job.get("checkpointKieUrls"), list) else []
 
         resolved_title = input_title
         resolved_script = input_script
-        kie_prompts: list[str] = []
+        kie_prompts: list[str] = [str(p).strip() for p in saved_kie_prompts if str(p).strip()][:2]
 
-        if mode in ("ai_auto", "title_only") and not sanitize_api_key(api_key):
-            raise RuntimeError(
-                f"Mode '{mode}' requires a valid AI API key. Add and verify your key in API & Keys before running."
+        has_script_checkpoint = bool(
+            saved_resolved_script
+            and (
+                saved_ckpt_stage in ("script_done", "film_verified", "kie_done")
+                or mode in ("ai_auto", "title_only")
             )
+        )
 
-        if api_key and mode in ("ai_auto", "title_only"):
-            word_target = max(25, int(duration_sec * 2.2))
-            if mode == "ai_auto":
-                user_brief = (
-                    f"Create an original, gripping short film concept and spoken script for a {duration_sec:.0f}-second video "
-                    f"in the Lemo-Opuscar '{style_name}' visual style. "
-                    f"Topic/direction from user: {input_prompt or 'Choose a fascinating science, design, or human-ingenuity story'}."
-                )
-            else:
-                user_brief = (
-                    f"The user provided this exact title: \"{input_title}\". Keep this title intact and write a compelling, "
-                    f"crisp {duration_sec:.0f}-second narration script (~{word_target} words) crafted for the Lemo-Opuscar '{style_name}' style."
-                )
-
-            plan_raw = call_openai_compatible(
-                base_url=base_url,
-                api_key=api_key,
-                model_id=model_id,
-                max_tokens=8192,
-                temperature=0.6,
-                reporter=reporter,
-                phase_label="Hermes Script Planner",
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are the Hermes Film Director Agent for the Lemo-Opuscar code-film engine. "
-                            "Be concise and direct. Return ONLY valid JSON with keys: "
-                            '{"title": string, "script": string, "image_prompts": [string, string]}. '
-                            "Write punchy, visual, human-scale sentences with zero markdown or stage directions."
-                        ),
-                    },
-                    {"role": "user", "content": user_brief},
-                ],
-            )
-            plan_obj = extract_json_block(plan_raw)
-            if mode == "ai_auto" and plan_obj.get("title"):
-                resolved_title = str(plan_obj["title"]).strip()[:200]
-            if plan_obj.get("script"):
-                resolved_script = str(plan_obj["script"]).strip()
-            if isinstance(plan_obj.get("image_prompts"), list):
-                kie_prompts = [str(p).strip() for p in plan_obj["image_prompts"] if str(p).strip()][:2]
-            if not resolved_script:
-                raise RuntimeError("Hermes Agent returned an empty script. Stopping before spending media credits.")
+        if has_script_checkpoint:
+            resolved_title = saved_resolved_title or resolved_title
+            resolved_script = saved_resolved_script
+            reporter.set_step("script", "done", f"Resumed saved script ({len(resolved_script.split())} words)")
             reporter.push(
+                status="planning",
+                progress=34,
+                current_stage="Resumed from saved script checkpoint",
                 log_level="success",
-                log_message=f"Hermes Agent generated script ({len(resolved_script.split())} words) for \"{resolved_title}\"",
-                extra={"resolvedTitle": resolved_title, "resolvedScript": resolved_script},
+                log_message=f"Checkpoint hit: reusing saved script ({len(resolved_script.split())} words) for \"{resolved_title}\" — skipping Phase 1 planning.",
+            )
+        else:
+            reporter.set_step("script", "in_progress", f"Mode: {mode} · Model: {model_id}")
+            reporter.push(
+                status="planning",
+                progress=24,
+                current_stage="Planning title, script & scene beats",
+                log_message=f"Hermes Agent starting creative planning in '{mode}' mode using {model_id}",
+            )
+
+            if mode in ("ai_auto", "title_only") and not sanitize_api_key(api_key):
+                raise RuntimeError(
+                    f"Mode '{mode}' requires a valid AI API key. Add and verify your key in API & Keys before running."
+                )
+
+            if api_key and mode in ("ai_auto", "title_only"):
+                word_target = max(25, int(duration_sec * 2.2))
+                if mode == "ai_auto":
+                    user_brief = (
+                        f"Create an original, gripping short film concept and spoken script for a {duration_sec:.0f}-second video "
+                        f"in the Lemo-Opuscar '{style_name}' visual style. "
+                        f"Topic/direction from user: {input_prompt or 'Choose a fascinating science, design, or human-ingenuity story'}."
+                    )
+                else:
+                    user_brief = (
+                        f"The user provided this exact title: \"{input_title}\". Keep this title intact and write a compelling, "
+                        f"crisp {duration_sec:.0f}-second narration script (~{word_target} words) crafted for the Lemo-Opuscar '{style_name}' style."
+                    )
+
+                plan_raw = call_openai_compatible(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model_id=model_id,
+                    max_tokens=8192,
+                    temperature=0.6,
+                    reporter=reporter,
+                    phase_label="Hermes Script Planner",
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are the Hermes Film Director Agent for the Lemo-Opuscar code-film engine. "
+                                "Be concise and direct. Return ONLY valid JSON with keys: "
+                                '{"title": string, "script": string, "image_prompts": [string, string]}. '
+                                "Write punchy, visual, human-scale sentences with zero markdown or stage directions."
+                            ),
+                        },
+                        {"role": "user", "content": user_brief},
+                    ],
+                )
+                plan_obj = extract_json_block(plan_raw)
+                if mode == "ai_auto" and plan_obj.get("title"):
+                    resolved_title = str(plan_obj["title"]).strip()[:200]
+                if plan_obj.get("script"):
+                    resolved_script = str(plan_obj["script"]).strip()
+                if isinstance(plan_obj.get("image_prompts"), list):
+                    kie_prompts = [str(p).strip() for p in plan_obj["image_prompts"] if str(p).strip()][:2]
+                if not resolved_script:
+                    raise RuntimeError("Hermes Agent returned an empty script. Stopping before spending media credits.")
+                reporter.push(
+                    log_level="success",
+                    log_message=f"Hermes Agent generated script ({len(resolved_script.split())} words) for \"{resolved_title}\"",
+                    extra={"resolvedTitle": resolved_title, "resolvedScript": resolved_script},
+                )
+
+            if not resolved_title:
+                resolved_title = input_prompt[:80] if input_prompt else f"{style_name} Short Film"
+            if not resolved_script:
+                raise RuntimeError("No script was provided or generated. Stopping job.")
+            if not kie_prompts:
+                kie_prompts = [
+                    f"{style_name} editorial illustration for '{resolved_title}', clean composition, bold focal subject",
+                    f"{style_name} climax frame showing transformation and clarity for '{resolved_title}'",
+                ]
+
+            reporter.set_step("script", "done", f"Title & script locked ({len(resolved_script.split())} words)")
+            reporter.push(
+                status="planning",
+                progress=34,
+                current_stage="Script & timeline locked",
+                extra={
+                    "resolvedTitle": resolved_title,
+                    "resolvedScript": resolved_script,
+                    "checkpointStage": "script_done",
+                    "checkpointKiePrompts": kie_prompts,
+                },
             )
 
         if not resolved_title:
             resolved_title = input_prompt[:80] if input_prompt else f"{style_name} Short Film"
-        if not resolved_script:
-            raise RuntimeError("No script was provided or generated. Stopping job.")
         if not kie_prompts:
             kie_prompts = [
                 f"{style_name} editorial illustration for '{resolved_title}', clean composition, bold focal subject",
                 f"{style_name} climax frame showing transformation and clarity for '{resolved_title}'",
             ]
-
-        reporter.set_step("script", "done", f"Title & script locked ({len(resolved_script.split())} words)")
-        reporter.push(
-            status="planning",
-            progress=34,
-            current_stage="Script & timeline locked",
-            extra={"resolvedTitle": resolved_title, "resolvedScript": resolved_script},
-        )
 
         # Prepare project folder inside Lemo-Opuscar
         safe_slug = re.sub(r"[^a-z0-9]+", "-", resolved_title.lower()).strip("-")[:42] or "opuscar-film"
@@ -773,15 +836,6 @@ def main():
         if project_dir.exists():
             shutil.rmtree(project_dir)
         project_dir.mkdir(parents=True, exist_ok=True)
-
-        # STEP 4: Author Lemo-Opuscar Film Code BEFORE spending Kie.ai credits!
-        reporter.set_step("compose", "in_progress", f"Authoring {style_name} HTML5 render(t) film")
-        reporter.push(
-            status="building",
-            progress=42,
-            current_stage=f"Hermes Agent authoring {style_name} film code",
-            log_message="Writing deterministic window.render(t) composition & synchronized audio mixer...",
-        )
 
         # Scaffold timeline.json (with pre-timed beats) and mix.py (audio mixer)
         timeline_data = write_fallback_film(
@@ -896,67 +950,6 @@ if (window.KIE_URLS.length > 0) {{
 """
             (project_dir / "index.html").write_text(host_html, encoding="utf-8")
 
-        if sanitize_api_key(api_key):
-            system_prompt = (
-                "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
-                "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~110–210 lines) defining:\n"
-                "`window.render = function(t, ctx, W, H, DUR) { ... };`\n"
-                "ALREADY PROVIDED GLOBALLY (do NOT redeclare HTML/canvas): `ctx`, `W`, `H`, `DUR`, "
-                "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.BEATS` (array of {start, end, kind, headline, caption, metric}), "
-                "`window.KIE_IMAGES`, `window.drawKieCard(ctx, idx, x, y, w, h, r)`, "
-                "`mulberry32(seed)`, `clamp(v, lo, hi)`, `easeOutCubic(x)`, `easeInOutQuad(x)`, `wrapText(ctx, text, maxW)`.\n"
-                "RULES:\n"
-                "1. Purely deterministic function of `t` (seconds from 0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame.\n"
-                "2. Faithfully embody the Lemo-Opuscar STYLE.md color palette, typography, characters/illustrations, camera motion, and composition.\n"
-                "3. Use `window.BEATS` to animate the opening title, distinct visual scenes with bespoke Canvas 2D artwork matching each beat, crisp bottom-left subtitles, and a closing card.\n"
-                "4. If `window.KIE_IMAGES.length > 0`, call `window.drawKieCard(ctx, idx, ...)` in 1–2 scenes.\n"
-                "5. Keep code compact, direct, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
-            )
-            user_prompt = (
-                f"STYLE: {style_name} ({style_slug})\n"
-                f"SIZE: {out_w}x{out_h} ({aspect_ratio}) · DURATION: {duration_sec:.1f}s\n"
-                f"TITLE: {resolved_title}\n"
-                f"SCRIPT:\n{resolved_script}\n\n"
-                f"STYLE.md GUIDE:\n{style_md[:2400]}\n\n"
-                "Write `film.js` implementing `window.render = function(t, ctx, W, H, DUR) { ... }` now."
-            )
-            raw_js_resp = call_openai_compatible(
-                base_url=base_url,
-                api_key=api_key,
-                model_id=model_id,
-                max_tokens=16384,
-                temperature=0.35,
-                reporter=reporter,
-                phase_label="Hermes Film Coder",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
-            candidate_js = extract_code_block(raw_js_resp, "js")
-            if not ("render" in candidate_js and ("function" in candidate_js or "=>" in candidate_js)):
-                raise RuntimeError(
-                    f"Hermes Agent output from '{model_id}' did not define a render(t) function ({len(candidate_js)} chars). "
-                    "Stopping before rendering or spending media credits."
-                )
-            (project_dir / "film.js").write_text(candidate_js, encoding="utf-8")
-            write_host_index_html([])
-            reporter.push(
-                log_level="success",
-                log_message=f"Hermes Agent authored custom {style_name} film.js ({len(candidate_js)} bytes).",
-            )
-
-        reporter.set_step("compose", "done", "Hermes film code ready")
-
-        # STEP 5: Fast syntax check + Lemo-Opuscar still.mjs check (with 1 LLM repair pass; no silent fallback!)
-        reporter.set_step("verify", "in_progress", "Checking film.js syntax & rendering verification stills")
-        reporter.push(
-            status="building",
-            progress=50,
-            current_stage="Verifying film.js syntax & rendered stills",
-            log_message=f"Validating film.js syntax and running Lemo-Opuscar still.mjs at {size_flag}...",
-        )
-
         mid_t = round(duration_sec * 0.45, 2)
         end_t = round(max(1.0, duration_sec - 1.0), 2)
 
@@ -971,48 +964,158 @@ if (window.KIE_URLS.length > 0) {{
                 timeout=180,
             )
 
-        rc, still_out = verify_film_once()
-        if rc != 0:
-            if sanitize_api_key(api_key) and (project_dir / "film.js").exists():
-                reporter.push(
-                    log_level="warn",
-                    log_message="Verification caught a JS error; asking Hermes Agent to repair film.js once...",
+        # STEP 4 & 5: Author & Verify Lemo-Opuscar Film Code (or resume directly from verified checkpoint!)
+        if saved_film_js:
+            (project_dir / "film.js").write_text(saved_film_js, encoding="utf-8")
+            write_host_index_html([])
+            reporter.set_step("compose", "done", f"Resumed verified film.js ({len(saved_film_js)} bytes)")
+            reporter.set_step("verify", "done", "Verified film.js restored from checkpoint")
+            reporter.push(
+                status="building",
+                progress=54,
+                current_stage="Resumed from verified film.js checkpoint",
+                log_level="success",
+                log_message=f"Checkpoint hit: restored verified film.js ({len(saved_film_js)} bytes) — skipping LLM coding.",
+            )
+        else:
+            reporter.set_step("compose", "in_progress", f"Authoring {style_name} HTML5 render(t) film")
+            reporter.push(
+                status="building",
+                progress=42,
+                current_stage=f"Hermes Agent authoring {style_name} film code",
+                log_message="Writing deterministic window.render(t) composition & synchronized audio mixer...",
+            )
+
+            if sanitize_api_key(api_key):
+                system_prompt = (
+                    "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
+                    "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~110–210 lines) defining:\n"
+                    "`window.render = function(t, ctx, W, H, DUR) { ... };`\n"
+                    "ALREADY PROVIDED GLOBALLY (do NOT redeclare HTML/canvas): `ctx`, `W`, `H`, `DUR`, "
+                    "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.BEATS` (array of {start, end, kind, headline, caption, metric}), "
+                    "`window.KIE_IMAGES`, `window.drawKieCard(ctx, idx, x, y, w, h, r)`, "
+                    "`mulberry32(seed)`, `clamp(v, lo, hi)`, `easeOutCubic(x)`, `easeInOutQuad(x)`, `wrapText(ctx, text, maxW)`.\n"
+                    "RULES:\n"
+                    "1. Purely deterministic function of `t` (seconds from 0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame.\n"
+                    "2. Faithfully embody the Lemo-Opuscar STYLE.md color palette, typography, characters/illustrations, camera motion, and composition.\n"
+                    "3. Use `window.BEATS` to animate the opening title, distinct visual scenes with bespoke Canvas 2D artwork matching each beat, crisp bottom-left subtitles, and a closing card.\n"
+                    "4. If `window.KIE_IMAGES.length > 0`, call `window.drawKieCard(ctx, idx, ...)` in 1–2 scenes.\n"
+                    "5. Keep code compact, direct, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
                 )
-                broken_js = (project_dir / "film.js").read_text(encoding="utf-8")
-                fix_resp = call_openai_compatible(
+                user_prompt = (
+                    f"STYLE: {style_name} ({style_slug})\n"
+                    f"SIZE: {out_w}x{out_h} ({aspect_ratio}) · DURATION: {duration_sec:.1f}s\n"
+                    f"TITLE: {resolved_title}\n"
+                    f"SCRIPT:\n{resolved_script}\n\n"
+                    f"STYLE.md GUIDE:\n{style_md[:2400]}\n\n"
+                    "Write `film.js` implementing `window.render = function(t, ctx, W, H, DUR) { ... }` now."
+                )
+                raw_js_resp = call_openai_compatible(
                     base_url=base_url,
                     api_key=api_key,
                     model_id=model_id,
                     max_tokens=16384,
-                    temperature=0.2,
+                    temperature=0.35,
                     reporter=reporter,
-                    phase_label="Hermes JS Repair",
+                    phase_label="Hermes Film Coder",
                     messages=[
-                        {"role": "system", "content": "Fix the JavaScript error in film.js defining `window.render = function(t, ctx, W, H, DUR)` and return ONLY the complete fixed JS in a ```js ... ``` block."},
-                        {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN film.js:\n{broken_js[:14000]}"},
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
                     ],
                 )
-                fixed_js = extract_code_block(fix_resp, "js")
-                (project_dir / "film.js").write_text(fixed_js, encoding="utf-8")
-                rc2, still_out2 = verify_film_once()
-                if rc2 != 0:
-                    raise RuntimeError(f"Still verification failed after Hermes repair: {still_out2[-400:]}")
-                reporter.push(log_level="success", log_message="Hermes repaired film.js and stills passed cleanly!")
+                candidate_js = extract_code_block(raw_js_resp, "js")
+                if not ("render" in candidate_js and ("function" in candidate_js or "=>" in candidate_js)):
+                    raise RuntimeError(
+                        f"Hermes Agent output from '{model_id}' did not define a render(t) function ({len(candidate_js)} chars). "
+                        "Stopping before rendering or spending media credits."
+                    )
+                (project_dir / "film.js").write_text(candidate_js, encoding="utf-8")
+                write_host_index_html([])
+                reporter.push(
+                    log_level="success",
+                    log_message=f"Hermes Agent authored custom {style_name} film.js ({len(candidate_js)} bytes).",
+                )
+
+            reporter.set_step("compose", "done", "Hermes film code ready")
+
+            # Fast syntax check + Lemo-Opuscar still.mjs check (with 1 LLM repair pass; no silent fallback!)
+            reporter.set_step("verify", "in_progress", "Checking film.js syntax & rendering verification stills")
+            reporter.push(
+                status="building",
+                progress=50,
+                current_stage="Verifying film.js syntax & rendered stills",
+                log_message=f"Validating film.js syntax and running Lemo-Opuscar still.mjs at {size_flag}...",
+            )
+
+            rc, still_out = verify_film_once()
+            if rc != 0:
+                if sanitize_api_key(api_key) and (project_dir / "film.js").exists():
+                    reporter.push(
+                        log_level="warn",
+                        log_message="Verification caught a JS error; asking Hermes Agent to repair film.js once...",
+                    )
+                    broken_js = (project_dir / "film.js").read_text(encoding="utf-8")
+                    fix_resp = call_openai_compatible(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model_id=model_id,
+                        max_tokens=16384,
+                        temperature=0.2,
+                        reporter=reporter,
+                        phase_label="Hermes JS Repair",
+                        messages=[
+                            {"role": "system", "content": "Fix the JavaScript error in film.js defining `window.render = function(t, ctx, W, H, DUR)` and return ONLY the complete fixed JS in a ```js ... ``` block."},
+                            {"role": "user", "content": f"ERROR OUTPUT:\n{still_out[-1200:]}\n\nBROKEN film.js:\n{broken_js[:14000]}"},
+                        ],
+                    )
+                    fixed_js = extract_code_block(fix_resp, "js")
+                    (project_dir / "film.js").write_text(fixed_js, encoding="utf-8")
+                    rc2, still_out2 = verify_film_once()
+                    if rc2 != 0:
+                        raise RuntimeError(f"Still verification failed after Hermes repair: {still_out2[-400:]}")
+                    reporter.push(log_level="success", log_message="Hermes repaired film.js and stills passed cleanly!")
+                else:
+                    raise RuntimeError(f"Still verification failed: {still_out[-400:]}")
             else:
-                raise RuntimeError(f"Still verification failed: {still_out[-400:]}")
-        else:
-            reporter.push(log_level="success", log_message="All verification stills passed cleanly with zero page errors.")
+                reporter.push(log_level="success", log_message="All verification stills passed cleanly with zero page errors.")
+
+            verified_js_text = (project_dir / "film.js").read_text(encoding="utf-8") if (project_dir / "film.js").exists() else ""
+            reporter.set_step("verify", "done", "Stills passed zero-error check")
+            if verified_js_text and len(verified_js_text) < 200000:
+                reporter.push(
+                    status="building",
+                    progress=55,
+                    current_stage="Verified film.js checkpoint saved",
+                    extra={
+                        "checkpointStage": "film_verified",
+                        "checkpointFilmJs": verified_js_text,
+                    },
+                )
 
         # Optional Kie.ai media generation — ONLY runs after Hermes planning, authoring, and verification all succeeded!
         if kie_enabled:
-            kie_assets = generate_kie_images(
-                kie_api_key=kie_api_key,
-                kie_model=kie_model,
-                prompts=kie_prompts,
-                aspect_ratio=aspect_ratio,
-                out_dir=project_dir / "assets",
-                reporter=reporter,
-            )
+            kie_assets: list[str] = []
+            if saved_kie_urls:
+                kie_assets = download_cached_kie_images(saved_kie_urls, project_dir / "assets", reporter)
+            else:
+                kie_assets, remote_kie_urls = generate_kie_images(
+                    kie_api_key=kie_api_key,
+                    kie_model=kie_model,
+                    prompts=kie_prompts,
+                    aspect_ratio=aspect_ratio,
+                    out_dir=project_dir / "assets",
+                    reporter=reporter,
+                )
+                if remote_kie_urls:
+                    reporter.push(
+                        status="building",
+                        progress=59,
+                        current_stage="Saved Kie.ai media checkpoint",
+                        extra={
+                            "checkpointStage": "kie_done",
+                            "checkpointKieUrls": remote_kie_urls,
+                        },
+                    )
             if kie_assets and (project_dir / "film.js").exists():
                 write_host_index_html(kie_assets)
                 rc_k, out_k = run_cmd(
@@ -1033,7 +1136,6 @@ if (window.KIE_URLS.length > 0) {{
             if "out" in str(cand) or "still" in str(cand):
                 poster_path = cand
                 break
-        reporter.set_step("verify", "done", "Stills passed zero-error check")
 
         # STEP 6: Synthesize audio soundtrack (or clean silent track for Visual Only mode)
         voice_mode = (job.get("voiceMode") or "auto").strip()

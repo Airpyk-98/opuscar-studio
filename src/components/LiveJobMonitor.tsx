@@ -8,6 +8,7 @@ import {
   Film,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Terminal,
   Trash2,
   XCircle,
@@ -19,7 +20,25 @@ interface Props {
   selectedJobId: string | null;
   onSelectJob: (id: string) => void;
   onSyncJob: (id: string) => Promise<void>;
+  onRetryJob: (id: string) => Promise<void>;
   onDeleteJob: (id: string) => Promise<void>;
+}
+
+function getResumeLabel(job: VideoJob): string {
+  if (Array.isArray(job.checkpointKieUrls) && job.checkpointKieUrls.length > 0) {
+    return 'Resume from Render';
+  }
+  if (job.checkpointFilmJs && job.checkpointFilmJs.trim().length > 0) {
+    return 'Resume from Media & Render';
+  }
+  if (
+    job.resolvedScript &&
+    job.resolvedScript.trim().length > 0 &&
+    (job.checkpointStage || ['ai_auto', 'title_only'].includes(job.mode))
+  ) {
+    return 'Resume from Film Coding';
+  }
+  return job.status === 'queued' ? 'Retry Dispatch' : 'Retry Production';
 }
 
 function statusGroup(status: VideoJob['status']): 'completed' | 'failed' | 'queued' | 'running' {
@@ -40,12 +59,15 @@ export const LiveJobMonitor: React.FC<Props> = ({
   selectedJobId,
   onSelectJob,
   onSyncJob,
+  onRetryJob,
   onDeleteJob,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   const activeJob = jobs.find((j) => j.id === selectedJobId) || jobs[0] || null;
+  const canResume = Boolean(activeJob && ['failed', 'queued', 'dispatched'].includes(activeJob.status));
 
   const copyLink = async (url: string, id: string) => {
     try {
@@ -64,6 +86,16 @@ export const LiveJobMonitor: React.FC<Props> = ({
       await onSyncJob(activeJob.id);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (!activeJob) return;
+    setRetrying(true);
+    try {
+      await onRetryJob(activeJob.id);
+    } finally {
+      setRetrying(false);
     }
   };
 
@@ -133,7 +165,20 @@ export const LiveJobMonitor: React.FC<Props> = ({
               </h2>
             </div>
 
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {canResume && (
+                <button
+                  type="button"
+                  className="primary-run-btn"
+                  style={{ width: 'auto', padding: '8px 14px', fontSize: 13, borderRadius: 12 }}
+                  onClick={handleRetry}
+                  disabled={retrying}
+                  title="Resume this job from its last completed checkpoint"
+                >
+                  {retrying ? <Loader2 size={14} className="spin" /> : <RotateCcw size={14} />}
+                  {retrying ? 'Resuming...' : getResumeLabel(activeJob)}
+                </button>
+              )}
               <button
                 type="button"
                 className="secondary-btn"
@@ -189,8 +234,26 @@ export const LiveJobMonitor: React.FC<Props> = ({
           </div>
 
           {activeJob.errorMessage && (
-            <div className="alert-banner error" role="alert">
+            <div
+              className="alert-banner error"
+              role="alert"
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
+            >
               <span>{activeJob.errorMessage}</span>
+              {canResume && (
+                <div>
+                  <button
+                    type="button"
+                    className="primary-run-btn"
+                    style={{ width: 'auto', padding: '8px 14px', fontSize: 13, borderRadius: 10 }}
+                    onClick={handleRetry}
+                    disabled={retrying}
+                  >
+                    {retrying ? <Loader2 size={14} className="spin" /> : <RotateCcw size={14} />}
+                    {retrying ? 'Resuming from checkpoint...' : getResumeLabel(activeJob)}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

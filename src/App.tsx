@@ -580,6 +580,40 @@ export function App() {
     });
   };
 
+  const handleRetryJob = async (jobId: string) => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return;
+    setBanner(null);
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch(`/api/jobs/${jobId}/retry`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setBanner({ type: 'error', text: data.error || 'Could not resume job.' });
+      return;
+    }
+    if (data.dispatchError) {
+      setBanner({
+        type: 'error',
+        text: `Checkpoint queued (${data.resumedFrom}), but GitHub instant trigger failed: ${data.dispatchError}. Verify your GitHub token in API & Keys.`,
+      });
+    } else {
+      setBanner({
+        type: 'success',
+        text:
+          data.dispatchMode === 'instant'
+            ? `Resumed from ${data.resumedFrom}! Live logs are streaming below.`
+            : `Queued resume from ${data.resumedFrom} for automatic runner pickup.`,
+      });
+    }
+  };
+
   const handleDeleteJob = async (jobId: string) => {
     if (!auth.currentUser) return;
     const idToken = await auth.currentUser.getIdToken();
@@ -1160,6 +1194,7 @@ export function App() {
             selectedJobId={selectedJobId}
             onSelectJob={setSelectedJobId}
             onSyncJob={handleSyncJob}
+            onRetryJob={handleRetryJob}
             onDeleteJob={handleDeleteJob}
           />
         )}
