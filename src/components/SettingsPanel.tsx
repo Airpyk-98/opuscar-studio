@@ -41,6 +41,7 @@ interface Props {
   onSavePreferences: () => Promise<void>;
   onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
   onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; latencyMs?: number; message?: string; error?: string }>;
+  onVerifyGithubToken: () => Promise<{ valid: boolean; message?: string; error?: string }>;
   onFetchLiveModels: () => Promise<{ models?: string[]; error?: string }>;
   onProbeFastModels: (models: string[]) => Promise<{ results?: ModelProbeResult[]; error?: string }>;
   savingPrefs: boolean;
@@ -60,6 +61,7 @@ export const SettingsPanel: React.FC<Props> = ({
   onSavePreferences,
   onVerifyKieKey,
   onVerifyLlmKey,
+  onVerifyGithubToken,
   onFetchLiveModels,
   onProbeFastModels,
   savingPrefs,
@@ -68,6 +70,8 @@ export const SettingsPanel: React.FC<Props> = ({
   const [kieStatus, setKieStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [llmChecking, setLlmChecking] = useState(false);
   const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [ghChecking, setGhChecking] = useState(false);
+  const [ghStatus, setGhStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [probingModels, setProbingModels] = useState(false);
@@ -197,6 +201,23 @@ export const SettingsPanel: React.FC<Props> = ({
       setLlmStatus({ ok: false, text: err instanceof Error ? err.message : 'Verification error' });
     } finally {
       setLlmChecking(false);
+    }
+  };
+
+  const handleVerifyGh = async () => {
+    setGhChecking(true);
+    setGhStatus(null);
+    try {
+      const res = await onVerifyGithubToken();
+      if (res.valid) {
+        setGhStatus({ ok: true, text: res.message || 'GitHub token verified & saved!' });
+      } else {
+        setGhStatus({ ok: false, text: res.error || 'GitHub token verification failed.' });
+      }
+    } catch (err) {
+      setGhStatus({ ok: false, text: err instanceof Error ? err.message : 'Verification error' });
+    } finally {
+      setGhChecking(false);
     }
   };
 
@@ -553,6 +574,16 @@ export const SettingsPanel: React.FC<Props> = ({
                 : 'Optional: ghp_... or github_pat_...'
             }
           />
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={handleVerifyGh}
+            disabled={!hasAnyGhToken || ghChecking}
+            style={{ flex: '0 0 auto' }}
+          >
+            {ghChecking ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
+            Verify
+          </button>
           {savedCreds.hasGithubToken && (
             <button
               type="button"
@@ -565,6 +596,11 @@ export const SettingsPanel: React.FC<Props> = ({
             </button>
           )}
         </div>
+        {ghStatus && (
+          <div className={`alert-banner ${ghStatus.ok ? 'success' : 'error'}`} style={{ marginTop: 10, marginBottom: 0 }}>
+            <span>{ghStatus.text}</span>
+          </div>
+        )}
       </div>
 
       <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>

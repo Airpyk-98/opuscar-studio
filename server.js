@@ -330,6 +330,57 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
   }
 });
 
+// Verify GitHub PAT has instant workflow_dispatch permission on Airpyk-98/opuscar-studio
+app.post('/api/github/check', verifyUser, async (req, res) => {
+  const saved = await loadAccountCredentials(req.user.uid);
+  const rawInput = cleanKeyInput(req.body?.githubToken);
+  const token = rawInput || saved.githubToken;
+  if (!token || token.length < 10) {
+    return res.status(400).json({ valid: false, error: 'Please enter a GitHub token first.' });
+  }
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'opuscar-studio',
+      },
+    });
+    if (resp.status === 401) {
+      return res.status(400).json({ valid: false, error: 'GitHub rejected this token (401 Bad credentials). Check for typos or expiration.' });
+    }
+    if (!resp.ok) {
+      const txt = (await resp.text().catch(() => '')).slice(0, 180);
+      return res.status(400).json({ valid: false, error: `GitHub returned HTTP ${resp.status}: ${txt}` });
+    }
+    const repo = await resp.json();
+    const scopes = resp.headers.get('x-oauth-scopes') || '';
+    const isClassic = token.startsWith('ghp_') || Boolean(scopes);
+    const hasPush = Boolean(repo?.permissions?.push || repo?.permissions?.admin || repo?.permissions?.maintain);
+    if (!hasPush) {
+      return res.status(400).json({
+        valid: false,
+        error: `This token only has read access to ${GITHUB_OWNER}/${GITHUB_REPO} (GitHub will return 403 on dispatch). Use a token owned by ${GITHUB_OWNER} with Actions: Read and write (fine-grained) or repo + workflow (classic).`,
+      });
+    }
+    if (isClassic && !/\brepo\b/.test(scopes) && !/\bworkflow\b/.test(scopes)) {
+      return res.status(400).json({
+        valid: false,
+        error: `Classic token is missing "workflow" / "repo" scopes (found: "${scopes || 'none'}").`,
+      });
+    }
+    const updated = rawInput ? await saveAccountCredentials(req.user.uid, { githubToken: rawInput }) : saved;
+    return res.json({
+      valid: true,
+      credentials: buildCredSummary(updated),
+      message: `Verified write access to ${GITHUB_OWNER}/${GITHUB_REPO} and saved for instant <2s triggers.`,
+    });
+  } catch (err) {
+    return res.status(400).json({ valid: false, error: `Could not verify GitHub token: ${err.message}` });
+  }
+});
+
 function isResponsesApiUrl(baseUrl) {
   const u = String(baseUrl || '').trim().toLowerCase().replace(/\/+$/, '');
   if (u.endsWith('/responses')) return true;

@@ -335,13 +335,20 @@ export function App() {
       }
       setSelectedJobId(data.jobId);
       setTab('productions');
-      setBanner({
-        type: 'success',
-        text:
-          data.dispatchMode === 'instant'
-            ? 'Production dispatched! Live progress and logs are streaming below.'
-            : 'Production logged & queued for automatic runner pickup. Live status will update automatically.',
-      });
+      if (data.dispatchError) {
+        setBanner({
+          type: 'error',
+          text: `Job logged at 4% (queued), but instant GitHub trigger failed: ${data.dispatchError}. Verify your GitHub token in API & Keys for instant <2s starts.`,
+        });
+      } else {
+        setBanner({
+          type: 'success',
+          text:
+            data.dispatchMode === 'instant'
+              ? 'Production dispatched! Live progress and logs are streaming below.'
+              : 'Production logged & queued for automatic runner pickup. Add a verified GitHub token in API & Keys for instant <2s trigger.',
+        });
+      }
     } catch (err) {
       setBanner({
         type: 'error',
@@ -449,6 +456,26 @@ export function App() {
     if (data.credentials) {
       setSavedCreds(data.credentials);
       setKieApiKey('');
+    }
+    return data;
+  };
+
+  const handleVerifyGithubToken = async () => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return { valid: false, error: 'Please sign in first.' };
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/github/check', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ githubToken: githubToken.trim() }),
+    });
+    const data = await res.json();
+    if (data.credentials) {
+      setSavedCreds(data.credentials);
+      setGithubToken('');
     }
     return data;
   };
@@ -1153,6 +1180,7 @@ export function App() {
             onSavePreferences={handleSavePreferences}
             onVerifyKieKey={handleVerifyKieKey}
             onVerifyLlmKey={handleVerifyLlmKey}
+            onVerifyGithubToken={handleVerifyGithubToken}
             onFetchLiveModels={handleFetchLiveModels}
             onProbeFastModels={handleProbeFastModels}
             savingPrefs={savingPrefs}
