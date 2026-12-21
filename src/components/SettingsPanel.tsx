@@ -20,9 +20,16 @@ import {
   type UserStudioSettings,
 } from '../types';
 
+export interface ModelProbeResult {
+  modelId: string;
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+}
+
 interface Props {
   settings: UserStudioSettings;
-  onChangeSettings: (next: UserStudioSettings) => void;
+  onChangeSettings: (next: UserStudioSettings, autoPersist?: boolean) => void;
   apiKey: string;
   onChangeApiKey: (val: string) => void;
   kieApiKey: string;
@@ -35,6 +42,7 @@ interface Props {
   onVerifyKieKey: () => Promise<{ valid: boolean; credits?: number | null; message?: string; error?: string }>;
   onVerifyLlmKey: () => Promise<{ valid: boolean; workingModel?: string; latencyMs?: number; message?: string; error?: string }>;
   onFetchLiveModels: () => Promise<{ models?: string[]; error?: string }>;
+  onProbeFastModels: (models: string[]) => Promise<{ results?: ModelProbeResult[]; error?: string }>;
   savingPrefs: boolean;
 }
 
@@ -53,6 +61,7 @@ export const SettingsPanel: React.FC<Props> = ({
   onVerifyKieKey,
   onVerifyLlmKey,
   onFetchLiveModels,
+  onProbeFastModels,
   savingPrefs,
 }) => {
   const [kieChecking, setKieChecking] = useState(false);
@@ -61,6 +70,8 @@ export const SettingsPanel: React.FC<Props> = ({
   const [llmStatus, setLlmStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [probingModels, setProbingModels] = useState(false);
+  const [probeResults, setProbeResults] = useState<ModelProbeResult[]>([]);
 
   const activePreset = PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0];
   const displayedModels = liveModels.length > 0 ? liveModels : activePreset.models;
@@ -74,12 +85,16 @@ export const SettingsPanel: React.FC<Props> = ({
     const preset = PROVIDER_PRESETS.find((p) => p.name === name);
     if (!preset) return;
     setLiveModels([]);
-    onChangeSettings({
-      ...settings,
-      providerName: preset.name,
-      baseUrl: preset.baseUrl,
-      modelId: preset.defaultModel,
-    });
+    setProbeResults([]);
+    onChangeSettings(
+      {
+        ...settings,
+        providerName: preset.name,
+        baseUrl: preset.baseUrl,
+        modelId: preset.defaultModel,
+      },
+      true
+    );
   };
 
   const handleLoadModels = async () => {
@@ -97,6 +112,36 @@ export const SettingsPanel: React.FC<Props> = ({
       setLlmStatus({ ok: false, text: err instanceof Error ? err.message : 'Failed to load models.' });
     } finally {
       setLoadingModels(false);
+    }
+  };
+
+  const handleProbeFast = async () => {
+    setProbingModels(true);
+    setLlmStatus(null);
+    try {
+      const candidates = activePreset.models.filter((m) => !m.includes('deepseek-v4.1-flash')).slice(0, 7);
+      const res = await onProbeFastModels(candidates);
+      if (res.results && res.results.length > 0) {
+        setProbeResults(res.results);
+        const working = res.results.filter((r) => r.ok);
+        if (working.length > 0) {
+          setLlmStatus({
+            ok: true,
+            text: `Found ${working.length} live working model${working.length === 1 ? '' : 's'}! Fastest: ${working[0].modelId} (${(working[0].latencyMs / 1000).toFixed(1)}s). Tap any green chip below to select & save it.`,
+          });
+        } else {
+          setLlmStatus({
+            ok: false,
+            text: 'None of the tested models responded within 12s. Check your API key or try another provider preset (e.g. OpenRouter / OpenAI / DeepSeek Direct).',
+          });
+        }
+      } else {
+        setLlmStatus({ ok: false, text: res.error || 'Model probe failed.' });
+      }
+    } catch (err) {
+      setLlmStatus({ ok: false, text: err instanceof Error ? err.message : 'Model probe failed.' });
+    } finally {
+      setProbingModels(false);
     }
   };
 
@@ -203,22 +248,41 @@ export const SettingsPanel: React.FC<Props> = ({
           <div className="field-group">
             <label className="field-label" htmlFor="model-id-input">
               <span>Model ID</span>
-              <button
-                type="button"
-                onClick={handleLoadModels}
-                disabled={loadingModels}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: 'var(--blue)',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  padding: 0,
-                }}
-              >
-                {loadingModels ? 'Loading live list...' : 'Load Live Models ↻'}
-              </button>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={handleProbeFast}
+                  disabled={!hasAnyLlmKey || probingModels}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--green)',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: hasAnyLlmKey ? 'pointer' : 'not-allowed',
+                    opacity: hasAnyLlmKey ? 1 : 0.45,
+                    padding: 0,
+                  }}
+                >
+                  {probingModels ? 'Testing models (~12s)...' : 'Test Working Models ⚡'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadModels}
+                  disabled={loadingModels}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--blue)',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    padding: 0,
+                  }}
+                >
+                  {loadingModels ? 'Loading...' : 'Load Live Models ↻'}
+                </button>
+              </span>
             </label>
             <input
               id="model-id-input"
@@ -228,14 +292,33 @@ export const SettingsPanel: React.FC<Props> = ({
               onChange={(e) => onChangeSettings({ ...settings, modelId: e.target.value })}
               placeholder="nvidia/nemotron-3.5-lightning-30b-a3b"
             />
-            {displayedModels.length > 0 && (
+            {probeResults.length > 0 && (
+              <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0 }}>
+                {probeResults.map((p) => (
+                  <button
+                    key={p.modelId}
+                    type="button"
+                    className={`chip-btn ${settings.modelId === p.modelId ? 'active' : ''}`}
+                    style={{
+                      borderColor: p.ok ? 'var(--green)' : 'var(--red)',
+                      opacity: p.ok ? 1 : 0.72,
+                    }}
+                    onClick={() => onChangeSettings({ ...settings, modelId: p.modelId }, true)}
+                    title={p.ok ? `Responded in ${(p.latencyMs / 1000).toFixed(1)}s` : p.error}
+                  >
+                    {p.ok ? `✓ ${p.modelId} (${(p.latencyMs / 1000).toFixed(1)}s)` : `✕ ${p.modelId} (${p.error || 'failed'})`}
+                  </button>
+                ))}
+              </div>
+            )}
+            {probeResults.length === 0 && displayedModels.length > 0 && (
               <div className="duration-chips" style={{ marginTop: 6, marginBottom: 0, maxHeight: 150, overflowY: 'auto' }}>
                 {displayedModels.map((m) => (
                   <button
                     key={m}
                     type="button"
                     className={`chip-btn ${settings.modelId === m ? 'active' : ''}`}
-                    onClick={() => onChangeSettings({ ...settings, modelId: m })}
+                    onClick={() => onChangeSettings({ ...settings, modelId: m }, true)}
                   >
                     {m}
                   </button>

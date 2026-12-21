@@ -37,14 +37,15 @@ import { getLowestPriceKieModel, KIE_MODELS } from './data/kieModels';
 import { LiveJobMonitor } from './components/LiveJobMonitor';
 import { SettingsPanel } from './components/SettingsPanel';
 import { AccountLibrarySheet } from './components/AccountLibrarySheet';
-import type {
-  AspectRatio,
-  CreationMode,
-  SavedAccountCredentials,
-  UserStudioSettings,
-  VideoJob,
-  VideoQuality,
-  VoiceMode,
+import {
+  PROVIDER_PRESETS,
+  type AspectRatio,
+  type CreationMode,
+  type SavedAccountCredentials,
+  type UserStudioSettings,
+  type VideoJob,
+  type VideoQuality,
+  type VoiceMode,
 } from './types';
 
 type TabKey = 'studio' | 'productions' | 'settings';
@@ -451,6 +452,23 @@ export function App() {
     return data;
   };
 
+  const handleChangeSettings = (next: UserStudioSettings, autoPersist = false) => {
+    setSettings(next);
+    if (autoPersist && auth.currentUser) {
+      setDoc(
+        doc(db, 'userSettings', auth.currentUser.uid),
+        {
+          ownerId: auth.currentUser.uid,
+          providerName: next.providerName,
+          baseUrl: next.baseUrl,
+          modelId: next.modelId,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
+  };
+
   const handleVerifyLlmKey = async () => {
     const signedInUser = await ensureSignedIn();
     if (!signedInUser) return { valid: false, error: 'Please sign in first.' };
@@ -472,6 +490,19 @@ export function App() {
       setSavedCreds(data.credentials);
       setApiKey('');
     }
+    if (data.valid) {
+      setDoc(
+        doc(db, 'userSettings', signedInUser.uid),
+        {
+          ownerId: signedInUser.uid,
+          providerName: settings.providerName,
+          baseUrl: settings.baseUrl,
+          modelId: settings.modelId,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
     return data;
   };
 
@@ -488,6 +519,25 @@ export function App() {
       body: JSON.stringify({
         baseUrl: settings.baseUrl,
         apiKey: apiKey.trim(),
+      }),
+    });
+    return await res.json();
+  };
+
+  const handleProbeFastModels = async (models: string[]) => {
+    const signedInUser = await ensureSignedIn();
+    if (!signedInUser) return { error: 'Please sign in first.' };
+    const idToken = await signedInUser.getIdToken();
+    const res = await fetch('/api/llm/probe-fast', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        baseUrl: settings.baseUrl,
+        apiKey: apiKey.trim(),
+        models,
       }),
     });
     return await res.json();
@@ -961,10 +1011,89 @@ export function App() {
                     <span>Style</span>
                     <strong>{selectedStyle.name}</strong>
                   </div>
-                  <div className="engine-row">
-                    <span>AI Model</span>
-                    <strong>{settings.modelId}</strong>
+                  <div className="engine-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>AI Model ({settings.providerName})</span>
+                      <button
+                        type="button"
+                        onClick={() => setTab('settings')}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: 'var(--blue)',
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        Test Working Models ⚡
+                      </button>
+                    </div>
+                    <select
+                      aria-label="Active AI Model"
+                      className="ios-select"
+                      style={{ fontSize: 13, padding: '8px 10px' }}
+                      value={settings.modelId}
+                      onChange={(e) => handleChangeSettings({ ...settings, modelId: e.target.value }, true)}
+                    >
+                      {Array.from(
+                        new Set([
+                          settings.modelId,
+                          ...((PROVIDER_PRESETS.find((p) => p.name === settings.providerName) || PROVIDER_PRESETS[0]).models),
+                        ])
+                      )
+                        .filter(Boolean)
+                        .map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                    </select>
                   </div>
+                  {settings.baseUrl.includes('integrate.api.nvidia.com') &&
+                    settings.modelId.includes('glm-5.3-flash') && (
+                      <div className="alert-banner error" style={{ margin: '8px 0 0', fontSize: 12.5, flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                        <span>
+                          <strong>Heads up:</strong> NVIDIA's hosted <code>z-ai/glm-5.3-flash</code> endpoint currently stalls with 0 bytes on free personal orgs. Switch to a working model right here:
+                        </span>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() =>
+                              handleChangeSettings(
+                                { ...settings, modelId: 'nvidia/nemotron-3.5-super-vl-120b-a12b' },
+                                true
+                              )
+                            }
+                          >
+                            Use nemotron-3.5-super-vl
+                          </button>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() =>
+                              handleChangeSettings(
+                                { ...settings, modelId: 'nvidia/nemotron-3.5-lightning-30b-a3b' },
+                                true
+                              )
+                            }
+                          >
+                            Use nemotron-3.5-lightning
+                          </button>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() =>
+                              handleChangeSettings({ ...settings, modelId: 'google/gemma-3-12b-it' }, true)
+                            }
+                          >
+                            Use gemma-3-12b-it
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   <div className="engine-row">
                     <span>AI API Key</span>
                     <strong style={{ color: hasAnyApiKey ? 'var(--green)' : 'var(--orange)' }}>
@@ -989,7 +1118,7 @@ export function App() {
                   disabled={submitting}
                 >
                   <Play size={17} fill="currentColor" />
-                  {submitting ? 'Starting Production...' : 'Run Production'}
+                  {submitting ? 'Verifying model & starting...' : 'Run Production'}
                 </button>
               </section>
             </div>
@@ -1011,7 +1140,7 @@ export function App() {
         {tab === 'settings' && (
           <SettingsPanel
             settings={settings}
-            onChangeSettings={setSettings}
+            onChangeSettings={handleChangeSettings}
             apiKey={apiKey}
             onChangeApiKey={setApiKey}
             kieApiKey={kieApiKey}
@@ -1024,6 +1153,7 @@ export function App() {
             onVerifyKieKey={handleVerifyKieKey}
             onVerifyLlmKey={handleVerifyLlmKey}
             onFetchLiveModels={handleFetchLiveModels}
+            onProbeFastModels={handleProbeFastModels}
             savingPrefs={savingPrefs}
           />
         )}

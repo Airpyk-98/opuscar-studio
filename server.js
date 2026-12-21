@@ -330,7 +330,76 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
   }
 });
 
-// Verify NVIDIA NIM / OpenAI-compatible API key & model live (with latency measurement + 20s stall detection)
+async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 15000 }) {
+  const cleanBase = String(baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
+  const endpoint = cleanBase.endsWith('/chat/completions') ? cleanBase : `${cleanBase}/chat/completions`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const startedAt = Date.now();
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        'User-Agent': 'OpuscarStudio/1.0',
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{ role: 'user', content: 'Reply OK' }],
+        max_tokens: 16,
+        stream: true,
+      }),
+    });
+    const headerMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      const text = (await resp.text().catch(() => '')).slice(0, 260);
+      return {
+        ok: false,
+        status: resp.status,
+        latencyMs: headerMs,
+        error: `HTTP ${resp.status} for "${modelId}": ${text}`,
+      };
+    }
+    // Wait for first non-empty payload chunk so we prove tokens actually flow (not just headers)
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      try {
+        let gotBytes = 0;
+        while (gotBytes === 0) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            gotBytes += value.length;
+          }
+        }
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+    } else {
+      await resp.text();
+    }
+    const latencyMs = Date.now() - startedAt;
+    return { ok: true, status: resp.status, latencyMs };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError' || String(err?.message || '').toLowerCase().includes('abort');
+    return {
+      ok: false,
+      timeout: isTimeout,
+      latencyMs,
+      error: isTimeout
+        ? `Model "${modelId}" stalled with 0 bytes for >${Math.round(timeoutMs / 1000)}s. Pick another model (or tap "Test Working Models" in API & Keys).`
+        : `Connection failed to ${endpoint}: ${err.message}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Verify NVIDIA NIM / OpenAI-compatible API key & model live (streaming first-token check + 20s stall detection)
 app.post('/api/llm/check', verifyUser, async (req, res) => {
   const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
@@ -348,53 +417,76 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
     });
   }
 
-  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-  const startedAt = Date.now();
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      signal: AbortSignal.timeout(22000),
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'User-Agent': 'OpuscarStudio/1.0',
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [{ role: 'user', content: 'Reply OK' }],
-        max_tokens: 32,
-      }),
-    });
-    const latencyMs = Date.now() - startedAt;
-    const text = await resp.text();
-    if (resp.ok) {
-      const updated = rawInput ? await saveAccountCredentials(req.user.uid, { apiKey: rawInput }) : saved;
-      const slowNote =
-        latencyMs > 10000
-          ? ' (Slow endpoint — consider nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it for faster renders.)'
-          : '';
-      return res.json({
-        valid: true,
-        workingModel: modelId,
-        latencyMs,
-        credentials: buildCredSummary(updated),
-        message: `Connected in ${(latencyMs / 1000).toFixed(1)}s! "${modelId}" responded cleanly and your key is saved.${slowNote}`,
-      });
-    }
-    return res.status(400).json({
-      valid: false,
-      error: `HTTP ${resp.status} for "${modelId}": ${text.slice(0, 260)}`,
-    });
-  } catch (err) {
-    const isTimeout = err?.name === 'TimeoutError' || String(err?.message || '').toLowerCase().includes('abort');
-    return res.status(400).json({
-      valid: false,
-      error: isTimeout
-        ? `Model "${modelId}" stalled for >22s without responding. This endpoint is overloaded right now — pick a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it.`
-        : `Connection failed to ${endpoint}: ${err.message}`,
+  const probe = await probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs: 20000 });
+  if (probe.ok) {
+    const updated = rawInput ? await saveAccountCredentials(req.user.uid, { apiKey: rawInput }) : saved;
+    const slowNote =
+      probe.latencyMs > 10000
+        ? ' (Slow endpoint — consider a faster model for smoother renders.)'
+        : '';
+    return res.json({
+      valid: true,
+      workingModel: modelId,
+      latencyMs: probe.latencyMs,
+      credentials: buildCredSummary(updated),
+      message: `Connected in ${(probe.latencyMs / 1000).toFixed(1)}s! "${modelId}" streamed cleanly and your key is saved.${slowNote}`,
     });
   }
+  return res.status(400).json({
+    valid: false,
+    latencyMs: probe.latencyMs,
+    error: probe.error,
+  });
+});
+
+// User-triggered parallel probe across candidate models to find which endpoints respond fastest right now
+app.post('/api/llm/probe-fast', verifyUser, async (req, res) => {
+  const saved = await loadAccountCredentials(req.user.uid);
+  const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
+  const rawInput = cleanKeyInput(req.body?.apiKey);
+  const apiKey = rawInput || saved.apiKey;
+
+  if (!apiKey || apiKey.length < 8) {
+    return res.status(400).json({ error: 'Please enter and save an API key first.' });
+  }
+  if (baseUrl.includes('integrate.api.nvidia.com') && !apiKey.startsWith('nvapi-')) {
+    return res.status(400).json({ error: 'NVIDIA NIM requires an "nvapi-..." API key.' });
+  }
+
+  const requested = Array.isArray(req.body?.models)
+    ? req.body.models.map((m) => String(m || '').trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const candidates =
+    requested.length > 0
+      ? requested
+      : [
+          'nvidia/nemotron-3.5-lightning-30b-a3b',
+          'nvidia/nemotron-3.5-super-vl-120b-a12b',
+          'google/gemma-3-12b-it',
+          'qwen/qwen4-35b-a3b',
+          'minimaxai/minimax-m3.1-flash',
+          'moonshotai/kimi-k3.1-pro',
+          'z-ai/glm-5.3-flash',
+        ];
+
+  const probes = await Promise.all(
+    candidates.map(async (modelId) => {
+      const r = await probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs: 12000 });
+      return {
+        modelId,
+        ok: r.ok,
+        latencyMs: r.latencyMs,
+        error: r.ok ? '' : (r.timeout ? 'Stalled (>12s)' : (r.error || 'Failed').slice(0, 120)),
+      };
+    })
+  );
+
+  probes.sort((a, b) => {
+    if (a.ok !== b.ok) return a.ok ? -1 : 1;
+    return a.latencyMs - b.latencyMs;
+  });
+
+  return res.json({ results: probes });
 });
 
 // Fetch live available chat models from user's configured OpenAI-compatible provider
@@ -455,7 +547,7 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
     const voiceMode = ['auto', 'silent'].includes(body.voiceMode) ? body.voiceMode : 'auto';
     const providerName = String(body.providerName || 'NVIDIA NIM').trim().slice(0, 64);
     const baseUrl = String(body.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().slice(0, 256);
-    const modelId = String(body.modelId || 'z-ai/glm-5.3-flash').trim().slice(0, 140);
+    const modelId = String(body.modelId || 'nvidia/nemotron-3.5-lightning-30b-a3b').trim().slice(0, 140);
 
     // Load saved account credentials & auto-save any newly provided keys
     const rawApiKey = cleanKeyInput(body.apiKey);
@@ -480,6 +572,21 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
       return res.status(400).json({
         error: 'AI Full Auto and Title Only require an AI API key. Add and save your key under API & Keys first.',
       });
+    }
+
+    // Fast pre-flight first-token check before booting a GitHub Actions runner or logging a doomed job
+    if (mode !== 'title_and_script') {
+      if (baseUrl.includes('integrate.api.nvidia.com') && !apiKey.startsWith('nvapi-')) {
+        return res.status(400).json({
+          error: `NVIDIA NIM requires an "nvapi-..." key, but your saved key starts with "${apiKey.slice(0, 6)}...". Update your key or provider under API & Keys.`,
+        });
+      }
+      const preflight = await probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs: 15000 });
+      if (!preflight.ok) {
+        return res.status(400).json({
+          error: `Pre-flight check stopped before starting runner: ${preflight.error}`,
+        });
+      }
     }
 
     const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
