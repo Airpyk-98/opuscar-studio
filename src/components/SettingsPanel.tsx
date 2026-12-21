@@ -77,8 +77,9 @@ export const SettingsPanel: React.FC<Props> = ({
   const displayedModels = liveModels.length > 0 ? liveModels : activePreset.models;
   const sortedKieModels = getSortedKieModels(settings.kieModality);
   const lowestModel = getLowestPriceKieModel(settings.kieModality);
-  const hasAnyLlmKey = Boolean(apiKey.trim() || savedCreds.hasApiKey);
+  const isKieLlm = settings.baseUrl.includes('api.kie.ai');
   const hasAnyKieKey = Boolean(kieApiKey.trim() || savedCreds.hasKieApiKey);
+  const hasAnyLlmKey = Boolean(apiKey.trim() || savedCreds.hasApiKey || (isKieLlm && hasAnyKieKey));
   const hasAnyGhToken = Boolean(githubToken.trim() || savedCreds.hasGithubToken);
 
   const handleProviderChange = (name: string) => {

@@ -330,13 +330,87 @@ app.post('/api/kie/check', verifyUser, async (req, res) => {
   }
 });
 
-async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 15000 }) {
+function isResponsesApiUrl(baseUrl) {
+  const u = String(baseUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+  if (u.endsWith('/responses')) return true;
+  if (u.includes('api.kie.ai/openai') || u.includes('api.kie.ai/grok') || u.includes('api.kie.ai/xai')) {
+    return !u.endsWith('/chat/completions');
+  }
+  return false;
+}
+
+function resolveLlmEndpoint(baseUrl) {
   const cleanBase = String(baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
-  const endpoint = cleanBase.endsWith('/chat/completions') ? cleanBase : `${cleanBase}/chat/completions`;
+  const useResponses = isResponsesApiUrl(cleanBase);
+  if (useResponses) {
+    return {
+      useResponses: true,
+      endpoint: cleanBase.endsWith('/responses') ? cleanBase : `${cleanBase}/responses`,
+    };
+  }
+  return {
+    useResponses: false,
+    endpoint: cleanBase.endsWith('/chat/completions') ? cleanBase : `${cleanBase}/chat/completions`,
+  };
+}
+
+function extractBodyApiError(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  // Handle single JSON object or first SSE data line
+  let candidate = trimmed;
+  if (trimmed.startsWith('data:')) {
+    const firstData = trimmed
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('data:') && l !== 'data: [DONE]');
+    if (!firstData) return '';
+    candidate = firstData.slice(5).trim();
+  }
+  if (!candidate.startsWith('{')) return '';
+  try {
+    const obj = JSON.parse(candidate);
+    if (obj && typeof obj.code === 'number' && obj.code !== 200) {
+      return `Provider code ${obj.code}: ${obj.msg || obj.message || JSON.stringify(obj).slice(0, 200)}`;
+    }
+    if (obj && obj.error) {
+      const msg = typeof obj.error === 'string' ? obj.error : (obj.error.message || JSON.stringify(obj.error));
+      return `Provider error: ${String(msg).slice(0, 240)}`;
+    }
+    if (obj && obj.type === 'response.failed' && obj.response?.error) {
+      return `Response failed: ${String(obj.response.error.message || JSON.stringify(obj.response.error)).slice(0, 240)}`;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 15000 }) {
+  const { useResponses, endpoint } = resolveLlmEndpoint(baseUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
   try {
+    const payload = useResponses
+      ? {
+          model: modelId,
+          stream: true,
+          input: [
+            {
+              role: 'user',
+              content: [{ type: 'input_text', text: 'Reply OK' }],
+            },
+          ],
+          reasoning: { effort: 'low' },
+        }
+      : {
+          model: modelId,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          max_tokens: 16,
+          stream: true,
+        };
+
     const resp = await fetch(endpoint, {
       method: 'POST',
       signal: controller.signal,
@@ -346,12 +420,7 @@ async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 1
         Accept: 'text/event-stream, application/json',
         'User-Agent': 'OpuscarStudio/1.0',
       },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [{ role: 'user', content: 'Reply OK' }],
-        max_tokens: 16,
-        stream: true,
-      }),
+      body: JSON.stringify(payload),
     });
     const headerMs = Date.now() - startedAt;
     if (!resp.ok) {
@@ -363,25 +432,30 @@ async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 1
         error: `HTTP ${resp.status} for "${modelId}": ${text}`,
       };
     }
-    // Wait for first non-empty payload chunk so we prove tokens actually flow (not just headers)
+    // Wait for first non-empty payload chunk & check for Kie.ai HTTP-200 JSON error bodies
+    let firstText = '';
     if (resp.body && typeof resp.body.getReader === 'function') {
       const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
       try {
-        let gotBytes = 0;
-        while (gotBytes === 0) {
+        while (!firstText.trim()) {
           const { value, done } = await reader.read();
           if (done) break;
           if (value && value.length > 0) {
-            gotBytes += value.length;
+            firstText += decoder.decode(value, { stream: true });
           }
         }
       } finally {
         reader.cancel().catch(() => {});
       }
     } else {
-      await resp.text();
+      firstText = await resp.text();
     }
     const latencyMs = Date.now() - startedAt;
+    const bodyErr = extractBodyApiError(firstText);
+    if (bodyErr) {
+      return { ok: false, status: 400, latencyMs, error: `${bodyErr} ("${modelId}")` };
+    }
     return { ok: true, status: resp.status, latencyMs };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
@@ -399,13 +473,23 @@ async function probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs = 1
   }
 }
 
-// Verify NVIDIA NIM / OpenAI-compatible API key & model live (streaming first-token check + 20s stall detection)
+function resolveProviderApiKey(baseUrl, rawInput, saved) {
+  if (rawInput) return rawInput;
+  if (String(baseUrl || '').includes('api.kie.ai')) {
+    if (saved.kieApiKey) return saved.kieApiKey;
+    if (saved.apiKey && !saved.apiKey.startsWith('nvapi-')) return saved.apiKey;
+    return '';
+  }
+  return saved.apiKey || '';
+}
+
+// Verify NVIDIA NIM / Kie.ai / OpenAI-compatible API key & model live (streaming first-token check + 20s stall detection)
 app.post('/api/llm/check', verifyUser, async (req, res) => {
   const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
   const modelId = String(req.body?.modelId || 'nvidia/nemotron-3.5-lightning-30b-a3b').trim();
   const rawInput = cleanKeyInput(req.body?.apiKey);
-  const apiKey = rawInput || saved.apiKey;
+  const apiKey = resolveProviderApiKey(baseUrl, rawInput, saved);
 
   if (!apiKey || apiKey.length < 8) {
     return res.status(400).json({ valid: false, error: 'Please enter an API key first.' });
@@ -413,13 +497,16 @@ app.post('/api/llm/check', verifyUser, async (req, res) => {
   if (baseUrl.includes('integrate.api.nvidia.com') && !apiKey.startsWith('nvapi-')) {
     return res.status(400).json({
       valid: false,
-      error: `NVIDIA NIM keys start with "nvapi-". Your key starts with "${apiKey.slice(0, 6)}...". Switch Provider Preset if this is an OpenAI, DeepSeek, or OpenRouter key.`,
+      error: `NVIDIA NIM keys start with "nvapi-". Your key starts with "${apiKey.slice(0, 6)}...". Switch Provider Preset if this is a Kie.ai, OpenAI, DeepSeek, or OpenRouter key.`,
     });
   }
 
   const probe = await probeLlmModelFirstToken({ baseUrl, apiKey, modelId, timeoutMs: 20000 });
   if (probe.ok) {
-    const updated = rawInput ? await saveAccountCredentials(req.user.uid, { apiKey: rawInput }) : saved;
+    const savePatch = rawInput
+      ? (baseUrl.includes('api.kie.ai') ? { apiKey: rawInput, kieApiKey: saved.kieApiKey || rawInput } : { apiKey: rawInput })
+      : null;
+    const updated = savePatch ? await saveAccountCredentials(req.user.uid, savePatch) : saved;
     const slowNote =
       probe.latencyMs > 10000
         ? ' (Slow endpoint — consider a faster model for smoother renders.)'
@@ -444,7 +531,7 @@ app.post('/api/llm/probe-fast', verifyUser, async (req, res) => {
   const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
   const rawInput = cleanKeyInput(req.body?.apiKey);
-  const apiKey = rawInput || saved.apiKey;
+  const apiKey = resolveProviderApiKey(baseUrl, rawInput, saved);
 
   if (!apiKey || apiKey.length < 8) {
     return res.status(400).json({ error: 'Please enter and save an API key first.' });
@@ -459,6 +546,8 @@ app.post('/api/llm/probe-fast', verifyUser, async (req, res) => {
   const candidates =
     requested.length > 0
       ? requested
+      : baseUrl.includes('api.kie.ai')
+      ? ['deepseek-v4-1-flash', 'kimi-k3']
       : [
           'nvidia/nemotron-3.5-lightning-30b-a3b',
           'nvidia/nemotron-3.5-super-vl-120b-a12b',
@@ -493,9 +582,11 @@ app.post('/api/llm/probe-fast', verifyUser, async (req, res) => {
 app.post('/api/llm/models', verifyUser, async (req, res) => {
   const saved = await loadAccountCredentials(req.user.uid);
   const baseUrl = String(req.body?.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, '');
-  const apiKey = cleanKeyInput(req.body?.apiKey) || saved.apiKey;
+  const apiKey = resolveProviderApiKey(baseUrl, cleanKeyInput(req.body?.apiKey), saved);
   const modelsUrl = baseUrl.endsWith('/chat/completions')
     ? baseUrl.replace(/\/chat\/completions$/, '/models')
+    : baseUrl.endsWith('/responses')
+    ? baseUrl.replace(/\/responses$/, '/models')
     : `${baseUrl}/models`;
   try {
     const headers = { Accept: 'application/json', 'User-Agent': 'OpuscarStudio/1.0' };
@@ -561,8 +652,8 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
         })
       : await loadAccountCredentials(req.user.uid);
 
-    const apiKey = rawApiKey || accountCreds.apiKey;
     const kieApiKey = rawKieApiKey || accountCreds.kieApiKey;
+    const apiKey = resolveProviderApiKey(baseUrl, rawApiKey, accountCreds);
     const githubToken = rawGithubToken || accountCreds.githubToken;
     const kieEnabled = Boolean(body.kieEnabled && kieApiKey);
     const kieModelId = String(body.kieModelId || '').trim().slice(0, 140);

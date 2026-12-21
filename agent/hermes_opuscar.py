@@ -182,6 +182,38 @@ def sanitize_api_key(raw: str) -> str:
     return re.sub(r"\s+", "", key)
 
 
+def _is_responses_api(base_url: str) -> bool:
+    u = (base_url or "").strip().lower().rstrip("/")
+    if u.endswith("/responses"):
+        return True
+    if any(p in u for p in ("api.kie.ai/openai", "api.kie.ai/grok", "api.kie.ai/xai")):
+        return not u.endswith("/chat/completions")
+    return False
+
+
+def _extract_responses_output_text(resp_obj: dict[str, Any]) -> tuple[str, str]:
+    out_parts: list[str] = []
+    reason_parts: list[str] = []
+    if isinstance(resp_obj.get("output_text"), str) and resp_obj["output_text"]:
+        out_parts.append(resp_obj["output_text"])
+    for item in resp_obj.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            for c in item.get("content") or []:
+                if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text"):
+                    out_parts.append(str(c["text"]))
+        elif itype == "reasoning":
+            for s in item.get("summary") or []:
+                if isinstance(s, dict) and s.get("text"):
+                    reason_parts.append(str(s["text"]))
+            for c in item.get("content") or []:
+                if isinstance(c, dict) and c.get("text"):
+                    reason_parts.append(str(c["text"]))
+    return "".join(out_parts).strip(), "".join(reason_parts).strip()
+
+
 def call_openai_compatible(
     *,
     base_url: str,
@@ -193,9 +225,12 @@ def call_openai_compatible(
     reporter: LiveReporter | None = None,
     phase_label: str = "LLM",
 ) -> str:
-    url = base_url.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
+    clean_base = base_url.rstrip("/")
+    use_responses = _is_responses_api(clean_base)
+    if use_responses:
+        url = clean_base if clean_base.endswith("/responses") else f"{clean_base}/responses"
+    else:
+        url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
 
     clean_key = sanitize_api_key(api_key)
     if not clean_key:
@@ -217,21 +252,43 @@ def call_openai_compatible(
 
     is_nvidia = "integrate.api.nvidia.com" in url
     model_lower = model_id.lower()
-    use_disable_thinking = is_nvidia and any(
-        k in model_lower for k in ("nemotron-3.5", "nemotron-3-", "qwen", "glm-5", "kimi", "deepseek")
-    )
-    payload: dict[str, Any] = {
-        "model": model_id,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": True,
-    }
-    if use_disable_thinking:
-        # NVIDIA NIM reasoning models (e.g. Nemotron 3.5 Lightning / Super VL) default to unbounded
-        # internal thinking and can burn 30k+ reasoning chars before emitting JSON/JS. Per NVIDIA NIM
-        # docs, disabling thinking directs 100% of max_tokens and speed straight to structured output.
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    if use_responses:
+        sys_chunks = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+        input_items = []
+        for m in messages:
+            if m.get("role") == "system":
+                continue
+            input_items.append(
+                {
+                    "role": m.get("role", "user"),
+                    "content": [{"type": "input_text", "text": str(m.get("content", ""))}],
+                }
+            )
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "stream": True,
+            "input": input_items,
+            "reasoning": {"effort": "low"},
+        }
+        if sys_chunks:
+            payload["instructions"] = "\n\n".join(sys_chunks)
+    else:
+        use_disable_thinking = is_nvidia and any(
+            k in model_lower for k in ("nemotron-3.5", "nemotron-3-", "qwen", "glm-5", "kimi", "deepseek")
+        )
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if use_disable_thinking:
+            # NVIDIA NIM reasoning models (e.g. Nemotron 3.5 Lightning / Super VL) default to unbounded
+            # internal thinking and can burn 30k+ reasoning chars before emitting JSON/JS. Per NVIDIA NIM
+            # docs, disabling thinking directs 100% of max_tokens and speed straight to structured output.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     last_err = None
     for attempt in range(3):
@@ -250,6 +307,9 @@ def call_openai_compatible(
                 if reporter:
                     reporter.push(log_message=f"{phase_label}: model '{model_id}' ignored chat_template_kwargs; retrying standard payload...")
                 continue
+            if r.status_code in (400, 422) and use_responses and "reasoning" in payload:
+                payload.pop("reasoning", None)
+                continue
             if r.status_code in (400, 401, 403, 404, 422):
                 body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
                 raise RuntimeError(f"Model '{model_id}' returned HTTP {r.status_code}: {body_snippet}")
@@ -265,6 +325,7 @@ def call_openai_compatible(
             ctype = (r.headers.get("content-type") or "").lower()
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
+            completed_resp_obj: dict[str, Any] | None = None
             finish_reason = ""
 
             if "text/event-stream" in ctype:
@@ -285,6 +346,19 @@ def call_openai_compatible(
                     if not raw_line:
                         continue
                     line = raw_line.strip()
+                    if line.startswith("{"):
+                        # Kie.ai can return HTTP 200 JSON error body even when stream=true was requested
+                        try:
+                            err_obj = json.loads(line)
+                            if isinstance(err_obj.get("code"), int) and err_obj["code"] != 200:
+                                raise RuntimeError(f"Provider code {err_obj['code']}: {err_obj.get('msg') or err_obj}")
+                            if err_obj.get("error"):
+                                raise RuntimeError(f"Provider error: {err_obj['error']}")
+                        except RuntimeError:
+                            raise
+                        except Exception:
+                            pass
+                        continue
                     if not line.startswith("data:"):
                         continue
                     payload_str = line[5:].strip()
@@ -294,31 +368,69 @@ def call_openai_compatible(
                         chunk = json.loads(payload_str)
                     except Exception:
                         continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    c0 = choices[0]
-                    if c0.get("finish_reason"):
-                        finish_reason = str(c0["finish_reason"])
-                    delta = c0.get("delta") or {}
-                    if delta.get("content"):
-                        content_parts.append(str(delta["content"]))
-                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
-                    if r_chunk:
-                        reasoning_parts.append(str(r_chunk))
+
+                    if isinstance(chunk.get("code"), int) and chunk["code"] != 200:
+                        raise RuntimeError(f"Provider code {chunk['code']}: {chunk.get('msg') or chunk}")
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Provider error: {chunk['error']}")
+
+                    if use_responses:
+                        ev_type = str(chunk.get("type") or "")
+                        if ev_type == "response.output_text.delta" and chunk.get("delta"):
+                            content_parts.append(str(chunk["delta"]))
+                        elif ev_type in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta") and chunk.get("delta"):
+                            reasoning_parts.append(str(chunk["delta"]))
+                        elif ev_type == "response.completed" and isinstance(chunk.get("response"), dict):
+                            completed_resp_obj = chunk["response"]
+                            finish_reason = str(completed_resp_obj.get("status") or "completed")
+                        elif ev_type == "response.failed":
+                            err_info = (chunk.get("response") or {}).get("error") or chunk
+                            raise RuntimeError(f"Responses API failed for '{model_id}': {err_info}")
+                    else:
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = str(c0["finish_reason"])
+                        delta = c0.get("delta") or {}
+                        if delta.get("content"):
+                            content_parts.append(str(delta["content"]))
+                        r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                        if r_chunk:
+                            reasoning_parts.append(str(r_chunk))
             else:
                 data = r.json()
-                c0 = (data.get("choices") or [{}])[0]
-                finish_reason = str(c0.get("finish_reason") or "")
-                msg = c0.get("message") or {}
-                if msg.get("content"):
-                    content_parts.append(str(msg["content"]))
-                r_msg = msg.get("reasoning_content") or msg.get("reasoning")
-                if r_msg:
-                    reasoning_parts.append(str(r_msg))
+                if isinstance(data.get("code"), int) and data["code"] != 200:
+                    raise RuntimeError(f"Provider code {data['code']}: {data.get('msg') or data}")
+                if data.get("error"):
+                    raise RuntimeError(f"Provider error: {data['error']}")
+                if use_responses or "output" in data:
+                    out_t, reas_t = _extract_responses_output_text(data)
+                    if out_t:
+                        content_parts.append(out_t)
+                    if reas_t:
+                        reasoning_parts.append(reas_t)
+                    finish_reason = str(data.get("status") or "completed")
+                else:
+                    c0 = (data.get("choices") or [{}])[0]
+                    finish_reason = str(c0.get("finish_reason") or "")
+                    msg = c0.get("message") or {}
+                    if msg.get("content"):
+                        content_parts.append(str(msg["content"]))
+                    r_msg = msg.get("reasoning_content") or msg.get("reasoning")
+                    if r_msg:
+                        reasoning_parts.append(str(r_msg))
 
             content_text = "".join(content_parts).strip()
             reasoning_text = "".join(reasoning_parts).strip()
+
+            if not content_text and completed_resp_obj:
+                out_t, reas_t = _extract_responses_output_text(completed_resp_obj)
+                if out_t:
+                    content_text = out_t
+                if reas_t and not reasoning_text:
+                    reasoning_text = reas_t
 
             if content_text:
                 return content_text
@@ -328,7 +440,7 @@ def call_openai_compatible(
             raise RuntimeError(
                 f"Model '{model_id}' returned empty content (finish_reason={finish_reason or 'unknown'}, "
                 f"reasoning_chars={len(reasoning_text)}, max_tokens={max_tokens}). "
-                "Try a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it in API & Keys."
+                "Try a faster model in API & Keys."
             )
         except RuntimeError:
             raise

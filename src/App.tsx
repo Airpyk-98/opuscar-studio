@@ -233,8 +233,9 @@ export function App() {
     [jobs]
   );
 
-  const hasAnyApiKey = Boolean(apiKey.trim() || savedCreds.hasApiKey);
+  const isKieLlm = settings.baseUrl.includes('api.kie.ai');
   const hasAnyKieKey = Boolean(kieApiKey.trim() || savedCreds.hasKieApiKey);
+  const hasAnyApiKey = Boolean(apiKey.trim() || savedCreds.hasApiKey || (isKieLlm && hasAnyKieKey));
 
   const activeKieModel = useMemo(() => {
     if (!hasAnyKieKey) return null;

@@ -112,6 +112,12 @@ export const PROVIDER_PRESETS = [
     ],
   },
   {
+    name: 'Kie.ai Chat',
+    baseUrl: 'https://api.kie.ai/openai/v1/responses',
+    defaultModel: 'deepseek-v4-1-flash',
+    models: ['deepseek-v4-1-flash', 'kimi-k3'],
+  },
+  {
     name: 'DeepSeek Direct',
     baseUrl: 'https://api.deepseek.com/v1',
     defaultModel: 'deepseek-flash',
@@ -131,8 +137,8 @@ export const PROVIDER_PRESETS = [
   },
   {
     name: 'Custom OpenAI-Compatible',
-    baseUrl: 'https://integrate.api.nvidia.com/v1',
-    defaultModel: 'deepseek-ai/deepseek-v4.1-flash',
+    baseUrl: 'https://api.kie.ai/openai/v1/responses',
+    defaultModel: 'deepseek-v4-1-flash',
     models: [],
   },
 ];
