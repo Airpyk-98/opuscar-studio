@@ -269,8 +269,13 @@ def call_openai_compatible(
             "model": model_id,
             "stream": True,
             "input": input_items,
-            "reasoning": {"effort": "low"},
         }
+        if "deepseek" in model_lower:
+            # Per Kie.ai DeepSeek V4.1 Flash docs: disable deep thinking so 100% of tokens go straight
+            # into structured JSON / film.js instead of burning 80k+ internal thinking chars.
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["reasoning"] = {"effort": "low"}
         if sys_chunks:
             payload["instructions"] = "\n\n".join(sys_chunks)
     else:
@@ -291,7 +296,7 @@ def call_openai_compatible(
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     last_err = None
-    for attempt in range(3):
+    for attempt in range(4):
         t_start = time.time()
         last_hb = t_start
         try:
@@ -306,6 +311,12 @@ def call_openai_compatible(
                 payload.pop("chat_template_kwargs", None)
                 if reporter:
                     reporter.push(log_message=f"{phase_label}: model '{model_id}' ignored chat_template_kwargs; retrying standard payload...")
+                continue
+            if r.status_code in (400, 422) and use_responses and "thinking" in payload:
+                payload.pop("thinking", None)
+                payload["reasoning"] = {"effort": "none"}
+                if reporter:
+                    reporter.push(log_message=f"{phase_label}: retrying '{model_id}' with reasoning.effort=none...")
                 continue
             if r.status_code in (400, 422) and use_responses and "reasoning" in payload:
                 payload.pop("reasoning", None)
@@ -437,22 +448,22 @@ def call_openai_compatible(
             if content_text:
                 return content_text
             if reasoning_text:
-                if ("{" in reasoning_text and "}" in reasoning_text) or "<html" in reasoning_text.lower() or "<canvas" in reasoning_text.lower():
+                if "window.render" in reasoning_text or ('"script"' in reasoning_text and "{" in reasoning_text):
                     return reasoning_text
             raise RuntimeError(
-                f"Model '{model_id}' returned empty content (finish_reason={finish_reason or 'unknown'}, "
-                f"reasoning_chars={len(reasoning_text)}, max_tokens={max_tokens}). "
-                "Try a faster model in API & Keys."
+                f"Model '{model_id}' returned 0 output chars after {len(reasoning_text)} thinking chars "
+                f"(finish_reason={finish_reason or 'unknown'}). "
+                "The model exhausted its token budget thinking before emitting code."
             )
         except RuntimeError:
             raise
         except requests.exceptions.Timeout:
             last_err = (
-                f"Provider stalled with no bytes for 60s on '{model_id}'. "
-                "This endpoint appears overloaded—try a faster model like nvidia/nemotron-3.5-lightning-30b-a3b or google/gemma-3-12b-it in API & Keys."
+                f"Provider stalled with no bytes for 120s on '{model_id}'. "
+                "This endpoint appears overloaded—try another model in API & Keys."
             )
             if attempt == 0 and reporter:
-                reporter.push(log_level="warn", log_message=f"{phase_label}: no bytes received for 60s from {model_id}; retrying once...")
+                reporter.push(log_level="warn", log_message=f"{phase_label}: no bytes received for 120s from {model_id}; retrying once...")
             time.sleep(2)
         except Exception as exc:
             last_err = str(exc)
@@ -472,10 +483,13 @@ def extract_json_block(text: str) -> dict[str, Any]:
 
 
 def extract_code_block(text: str, lang: str = "js") -> str:
-    # Closed fenced block matching requested language or generic fence
-    m = re.search(rf"```(?:{lang}|javascript|html)?\s*\n(.*?)```", text, flags=re.S | re.I)
-    if m:
-        return m.group(1).strip()
+    # Prefer the largest closed fenced block defining render (avoid grabbing tiny inline snippets)
+    blocks = [b.strip() for b in re.findall(rf"```(?:{lang}|javascript|html)?\s*\n(.*?)```", text, flags=re.S | re.I) if b.strip()]
+    if blocks:
+        render_blocks = [b for b in blocks if "render" in b and ("function" in b or "=>" in b)]
+        if render_blocks:
+            return max(render_blocks, key=len)
+        return max(blocks, key=len)
     # Unclosed fenced block (e.g. if model hit max_tokens right near the end)
     m_open = re.search(rf"```(?:{lang}|javascript|html)?\s*\n(.*)$", text, flags=re.S | re.I)
     if m_open:
