@@ -191,7 +191,7 @@ def _is_responses_api(base_url: str) -> bool:
     u = (base_url or "").strip().lower().rstrip("/")
     if u.endswith("/responses"):
         return True
-    if any(p in u for p in ("api.kie.ai/openai", "api.kie.ai/grok", "api.kie.ai/xai")):
+    if any(p in u for p in ("api.kie.ai/openai", "api.kie.ai/codex", "api.kie.ai/grok", "api.kie.ai/xai")):
         return not u.endswith("/chat/completions")
     return False
 
@@ -230,6 +230,7 @@ def call_openai_compatible(
     reporter: LiveReporter | None = None,
     phase_label: str = "LLM",
     image_data_url: str | None = None,
+    reasoning_effort: str = "low",
 ) -> str:
     clean_base = base_url.rstrip("/")
     use_responses = _is_responses_api(clean_base)
@@ -258,36 +259,39 @@ def call_openai_compatible(
 
     is_nvidia = "integrate.api.nvidia.com" in url
     model_lower = model_id.lower()
+    image_attached = bool(image_data_url)
 
-    if use_responses:
-        sys_chunks = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
-        input_items = []
-        non_sys = [m for m in messages if m.get("role") != "system"]
-        for idx_m, m in enumerate(non_sys):
-            parts: list[dict[str, Any]] = [{"type": "input_text", "text": str(m.get("content", ""))}]
-            if image_data_url and idx_m == len(non_sys) - 1:
-                parts.append({"type": "input_image", "image_url": image_data_url})
-            input_items.append({"role": m.get("role", "user"), "content": parts})
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "stream": True,
-            "input": input_items,
-        }
-        if "deepseek" in model_lower:
-            # Per Kie.ai DeepSeek V4.1 Flash docs: disable deep thinking so 100% of tokens go straight
-            # into structured JSON / film.js instead of burning 80k+ internal thinking chars.
-            payload["thinking"] = {"type": "disabled"}
-        else:
-            payload["reasoning"] = {"effort": "low"}
-        if sys_chunks:
-            payload["instructions"] = "\n\n".join(sys_chunks)
-    else:
+    def _build_payload(with_image: bool) -> dict[str, Any]:
+        if use_responses:
+            sys_chunks = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+            input_items = []
+            non_sys = [m for m in messages if m.get("role") != "system"]
+            for idx_m, m in enumerate(non_sys):
+                parts: list[dict[str, Any]] = [{"type": "input_text", "text": str(m.get("content", ""))}]
+                if with_image and image_data_url and idx_m == len(non_sys) - 1:
+                    parts.append({"type": "input_image", "image_url": image_data_url})
+                input_items.append({"role": m.get("role", "user"), "content": parts})
+            p: dict[str, Any] = {
+                "model": model_id,
+                "stream": True,
+                "input": input_items,
+            }
+            if "deepseek" in model_lower:
+                # Per Kie.ai DeepSeek V4.1 Flash docs: disable deep thinking so 100% of tokens go straight
+                # into structured JSON / film.js instead of burning 80k+ internal thinking chars.
+                p["thinking"] = {"type": "disabled"}
+            else:
+                p["reasoning"] = {"effort": reasoning_effort}
+            if sys_chunks:
+                p["instructions"] = "\n\n".join(sys_chunks)
+            return p
+
         use_disable_thinking = is_nvidia and any(
             k in model_lower for k in ("nemotron-3.5", "nemotron-3-", "qwen", "glm-5", "kimi", "deepseek")
         )
         chat_msgs: list[dict[str, Any]] = []
         for idx_m, m in enumerate(messages):
-            if image_data_url and idx_m == len(messages) - 1 and m.get("role") == "user":
+            if with_image and image_data_url and idx_m == len(messages) - 1 and m.get("role") == "user":
                 chat_msgs.append(
                     {
                         "role": "user",
@@ -299,7 +303,7 @@ def call_openai_compatible(
                 )
             else:
                 chat_msgs.append(m)
-        payload = {
+        p = {
             "model": model_id,
             "messages": chat_msgs,
             "temperature": temperature,
@@ -307,13 +311,13 @@ def call_openai_compatible(
             "stream": True,
         }
         if use_disable_thinking:
-            # NVIDIA NIM reasoning models (e.g. Nemotron 3.5 Lightning / Super VL) default to unbounded
-            # internal thinking and can burn 30k+ reasoning chars before emitting JSON/JS. Per NVIDIA NIM
-            # docs, disabling thinking directs 100% of max_tokens and speed straight to structured output.
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            p["chat_template_kwargs"] = {"enable_thinking": False}
+        return p
+
+    payload = _build_payload(with_image=image_attached)
 
     last_err = None
-    for attempt in range(4):
+    for attempt in range(5):
         t_start = time.time()
         last_hb = t_start
         try:
@@ -337,6 +341,12 @@ def call_openai_compatible(
                 continue
             if r.status_code in (400, 422) and use_responses and "reasoning" in payload:
                 payload.pop("reasoning", None)
+                continue
+            if r.status_code in (400, 422) and image_attached:
+                image_attached = False
+                payload = _build_payload(with_image=False)
+                if reporter:
+                    reporter.push(log_message=f"{phase_label}: model '{model_id}' is text-only; retrying without image reference...")
                 continue
             if r.status_code in (400, 401, 403, 404, 422):
                 body_snippet = (r.text or "").strip().replace("\n", " ")[:300]
@@ -627,14 +637,116 @@ def download_cached_kie_images(urls: list[str], out_dir: Path, reporter: LiveRep
     return saved_rel
 
 
+def fetch_style_reference_bundle(
+    style_slug: str,
+    style_name: str,
+    reporter: LiveReporter,
+) -> tuple[str, str, Path | None, str | None]:
+    """
+    Loads the FULL official Lemo-Opuscar STYLE.md (up to 12,000 chars), fetches the style's
+    official demo code excerpts (styles/<slug>/demo/) and official poster.jpg on demand so the
+    Hermes Agent can match the real Lemo-Opuscar visual medium & texture craft.
+    Returns: (full_style_md, demo_code_excerpt, poster_local_path, poster_data_url)
+    """
+    style_dir = LEMO_HOME / "styles" / style_slug
+    style_md_path = style_dir / "STYLE.md"
+    style_md = (
+        style_md_path.read_text(encoding="utf-8")[:12000]
+        if style_md_path.exists()
+        else f"Style: {style_name} ({style_slug})"
+    )
+
+    # 1. Fetch official poster.jpg (local sparse-checkout or direct raw GitHub URL fallback)
+    poster_local = LEMO_HOME / ".cache_posters" / f"{style_slug}.jpg"
+    poster_local.parent.mkdir(parents=True, exist_ok=True)
+    if (style_dir / "poster.jpg").exists():
+        poster_local = style_dir / "poster.jpg"
+    elif not poster_local.exists():
+        try:
+            pr = requests.get(
+                f"https://raw.githubusercontent.com/lemomo-ai/lemo-opuscar/main/styles/{style_slug}/poster.jpg",
+                timeout=15,
+            )
+            if pr.status_code == 200 and len(pr.content) > 2000:
+                poster_local.write_bytes(pr.content)
+        except Exception:
+            pass
+
+    poster_data_url: str | None = None
+    if poster_local.exists():
+        try:
+            from PIL import Image
+            im = Image.open(poster_local).convert("RGB")
+            im.thumbnail((640, 360), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=82, optimize=True)
+            poster_data_url = f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+        except Exception:
+            poster_data_url = None
+    else:
+        poster_local = None
+
+    # 2. Sparse-checkout this single style's demo/ source on demand (~2-3s) to learn its real drawing techniques
+    demo_dir = style_dir / "demo"
+    if not demo_dir.exists():
+        try:
+            run_cmd(
+                ["git", "sparse-checkout", "add", f"styles/{style_slug}/demo"],
+                cwd=LEMO_HOME,
+                timeout=35,
+            )
+        except Exception:
+            pass
+
+    demo_chunks: list[str] = []
+    budget = 7500
+    if demo_dir.exists():
+        cand_files: list[Path] = []
+        # Prioritize engine/ helpers first, then film.js / full.js / index.html
+        eng_dir = demo_dir / "engine"
+        if eng_dir.exists():
+            cand_files.extend(sorted(eng_dir.glob("*.js"))[:4])
+        for fname in ("film.js", "full.js", "main.js", "index.html"):
+            fp = demo_dir / fname
+            if fp.exists():
+                cand_files.append(fp)
+        for fp in cand_files:
+            if budget <= 400:
+                break
+            try:
+                raw = fp.read_text(encoding="utf-8", errors="ignore")
+                # Strip long base64 strings or huge numeric arrays to keep pure technique code
+                raw = re.sub(r"data:[^'\"]{80,}", "data:<omitted>", raw)
+                snippet = raw[: min(len(raw), min(2800, budget))]
+                rel = fp.relative_to(demo_dir)
+                demo_chunks.append(f"// --- Official demo/{rel} (technique reference) ---\n{snippet}")
+                budget -= len(snippet)
+            except Exception:
+                continue
+
+    demo_excerpt = "\n\n".join(demo_chunks)
+    if demo_chunks or poster_data_url:
+        reporter.push(
+            log_message=(
+                f"Loaded full {style_slug}/STYLE.md ({len(style_md)} chars)"
+                + (f", official poster reference" if poster_data_url else "")
+                + (f", and {len(demo_chunks)} demo technique file(s)." if demo_chunks else ".")
+            )
+        )
+    return style_md, demo_excerpt, poster_local, poster_data_url
+
+
 def build_contact_sheet_and_pixel_audit(
     still_paths: list[Path],
     timestamps: list[float],
+    ref_poster_path: Path | None = None,
 ) -> tuple[str | None, list[str]]:
     """
     Lemo-Opuscar DIRECTOR.md §5 & §11 helper:
     1) Automated pixel audit for blank/solid frames and frozen consecutive scenes.
-    2) Builds a compact 3x2 labeled JPEG contact sheet as a base64 data URL for multimodal visual review.
+    2) Builds a side-by-side comparison sheet placing the official Lemo-Opuscar style poster
+       on top above the 3x2 grid of rendered frames so the Visual Director & Polish Agent can
+       directly compare texture, palette, typography, and craft against the real target style.
     """
     issues: list[str] = []
     try:
@@ -670,29 +782,52 @@ def build_contact_sheet_and_pixel_audit(
     if not imgs:
         return None, issues
 
-    # Tile into compact 3x2 contact sheet (<140 KB JPEG)
     cols = 3
     rows = (len(imgs) + cols - 1) // cols
     sample_w, sample_h = imgs[0][1].size
     tile_w = 420
     tile_h = max(180, int(round(tile_w * (sample_h / max(1, sample_w)))))
-    pad = 8
-    sheet = Image.new("RGB", (cols * tile_w + (cols + 1) * pad, rows * tile_h + (rows + 1) * pad), (18, 20, 24))
+    pad = 10
+    sheet_w = cols * tile_w + (cols + 1) * pad
+
+    ref_im = None
+    ref_h = 0
+    if ref_poster_path and ref_poster_path.exists():
+        try:
+            ref_im = Image.open(ref_poster_path).convert("RGB")
+            ref_w = min(sheet_w - 2 * pad, int(tile_w * 1.65))
+            ref_h = max(160, int(round(ref_w * (ref_im.height / max(1, ref_im.width)))))
+            ref_im = ref_im.resize((ref_w, ref_h), Image.Resampling.LANCZOS)
+        except Exception:
+            ref_im = None
+            ref_h = 0
+
+    top_offset = (ref_h + pad * 2) if ref_im is not None else 0
+    sheet_h = top_offset + rows * tile_h + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 20, 24))
     draw = ImageDraw.Draw(sheet)
+
+    if ref_im is not None:
+        rx = (sheet_w - ref_im.width) // 2
+        ry = pad
+        sheet.paste(ref_im, (rx, ry))
+        banner = "TARGET LEMO-OPUSCAR STYLE REFERENCE (Match this craft, texture & palette)"
+        draw.rectangle([rx + 8, ry + 8, rx + 8 + len(banner) * 6 + 16, ry + 28], fill=(180, 45, 35))
+        draw.text((rx + 14, ry + 12), banner, fill=(255, 255, 255))
 
     for idx, (ts, im, _) in enumerate(imgs):
         r_idx = idx // cols
         c_idx = idx % cols
         x0 = pad + c_idx * (tile_w + pad)
-        y0 = pad + r_idx * (tile_h + pad)
+        y0 = top_offset + pad + r_idx * (tile_h + pad)
         thumb = im.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
         sheet.paste(thumb, (x0, y0))
-        label = f"#{idx + 1} t={ts:.1f}s"
+        label = f"OURS #{idx + 1} t={ts:.1f}s"
         draw.rectangle([x0 + 6, y0 + 6, x0 + 6 + len(label) * 7 + 12, y0 + 24], fill=(0, 0, 0))
         draw.text((x0 + 12, y0 + 9), label, fill=(255, 255, 255))
 
     buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=78, optimize=True)
+    sheet.save(buf, format="JPEG", quality=82, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}", issues
 
@@ -1143,17 +1278,22 @@ def main():
         fps = int(q_cfg["fps"])
         size_flag = f"{out_w}x{out_h}"
 
-        # STEP 2: Load Lemo-Opuscar Style Guide
-        reporter.set_step("skill", "in_progress", f"Loading styles/{style_slug}/STYLE.md")
+        # STEP 2: Load FULL Lemo-Opuscar Style Guide, Official Poster Reference & Demo Techniques
+        reporter.set_step("skill", "in_progress", f"Loading styles/{style_slug}/STYLE.md, demo & poster")
         reporter.push(
             status="initializing",
             progress=14,
-            current_stage=f"Loading Lemo-Opuscar skill ({style_name})",
+            current_stage=f"Loading Lemo-Opuscar skill & reference ({style_name})",
             log_message=f"Claimed job {job_id} · {style_name} · {size_flag} @ {fps}fps · {duration_sec:.0f}s",
         )
-        style_md_path = LEMO_HOME / "styles" / style_slug / "STYLE.md"
-        style_md = style_md_path.read_text(encoding="utf-8")[:5500] if style_md_path.exists() else f"Style: {style_name} ({style_slug})"
-        reporter.set_step("skill", "done", f"Loaded {style_slug}/STYLE.md")
+        style_md, demo_excerpt, ref_poster_path, ref_poster_data_url = fetch_style_reference_bundle(
+            style_slug, style_name, reporter
+        )
+        reporter.set_step(
+            "skill",
+            "done",
+            f"Loaded {style_slug} STYLE.md + {'poster & demo' if demo_excerpt else ('poster' if ref_poster_data_url else 'guide')}",
+        )
 
         # STEP 3: Plan Title & Script (Hermes Agent Phase 1 — supports checkpoint resume!)
         saved_ckpt_stage = (job.get("checkpointStage") or "").strip()
@@ -1341,6 +1481,9 @@ def main():
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{resolved_title}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=JetBrains+Mono:wght@400;600&family=Jost:wght@400;500;600;700&family=Patrick+Hand&family=Playfair+Display:ital,wght@0,600;0,700;1,500&display=swap" rel="stylesheet" />
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{ width: 100%; height: 100%; overflow: hidden; background: #111; }}
@@ -1354,11 +1497,33 @@ window.DUR = {duration_sec:.2f};
 window.TITLE = {json.dumps(resolved_title)};
 window.SCRIPT = {json.dumps(resolved_script)};
 window.STYLE_NAME = {json.dumps(style_name)};
+window.STYLE_SLUG = {json.dumps(style_slug)};
 window.BEATS = {beats_json};
 window.KIE_URLS = {kie_json};
 window.KIE_IMAGES = [];
 window.canvas = document.getElementById('stage');
 window.ctx = window.canvas.getContext('2d');
+
+// --- Lemo-Opuscar core/lib.js deterministic math, easing & spline helpers ---
+window.TAU = Math.PI * 2;
+window.clamp = function(v, lo, hi) {{
+  if (lo === undefined) lo = 0;
+  if (hi === undefined) hi = 1;
+  return Math.max(lo, Math.min(hi, v));
+}};
+window.lerp = function(a, b, t) {{ return a + (b - a) * t; }};
+window.seg = function(t, a, b) {{ return window.clamp((t - a) / Math.max(1e-6, b - a), 0, 1); }};
+window.ss = function(t) {{ t = window.clamp(t, 0, 1); return t * t * (3 - 2 * t); }};
+window.eio = function(t) {{ t = window.clamp(t, 0, 1); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }};
+window.eo = function(t) {{ return 1 - Math.pow(1 - window.clamp(t, 0, 1), 3); }};
+window.ei = function(t) {{ return Math.pow(window.clamp(t, 0, 1), 3); }};
+window.back = function(t, s) {{ s = s === undefined ? 1.8 : s; t = window.clamp(t, 0, 1) - 1; return 1 + t * t * ((s + 1) * t + s); }};
+window.spring = function(t, k, z) {{ k = k || 7; z = z || 0.35; t = Math.max(0, t); return 1 - Math.exp(-z * k * t) * Math.cos(k * Math.sqrt(1 - z * z) * t * 1.6); }};
+window.env = function(t, a, b, fi, fo) {{ fi = fi || 0.3; fo = fo || 0.3; return Math.min(window.seg(t, a, a + fi), 1 - window.seg(t, b - fo, b)); }};
+window.easeOutCubic = window.eo;
+window.easeInOutQuad = function(x) {{ x = window.clamp(x, 0, 1); return x < 0.5 ? 2*x*x : 1 - Math.pow(-2*x+2, 2)/2; }};
+window.hash = function(n) {{ n = Math.sin(n * 127.1 + 311.7) * 43758.5453; return n - Math.floor(n); }};
+window.vnoise = function(x) {{ const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return window.lerp(window.hash(i), window.hash(i + 1), u); }};
 window.mulberry32 = function(a) {{
   return function() {{
     let t = a += 0x6D2B79F5;
@@ -1367,9 +1532,6 @@ window.mulberry32 = function(a) {{
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }};
 }};
-window.clamp = function(v, lo, hi) {{ return Math.max(lo, Math.min(hi, v)); }};
-window.easeOutCubic = function(x) {{ return 1 - Math.pow(1 - window.clamp(x, 0, 1), 3); }};
-window.easeInOutQuad = function(x) {{ x = window.clamp(x, 0, 1); return x < 0.5 ? 2*x*x : 1 - Math.pow(-2*x+2, 2)/2; }};
 window.wrapText = function(c, text, maxW) {{
   const words = String(text || '').split(/\\s+/).filter(Boolean);
   const lines = [];
@@ -1382,6 +1544,177 @@ window.wrapText = function(c, text, maxW) {{
   if (line) lines.push(line);
   return lines;
 }};
+
+// --- Pre-baked tactile surface, hand-drawn ink & wax-crayon material helpers ---
+window.createPaperCanvas = function(W, H, bgHex, grainAmt, seed) {{
+  const oc = document.createElement('canvas');
+  oc.width = W; oc.height = H;
+  const g = oc.getContext('2d');
+  g.fillStyle = bgHex || '#F5F0E6';
+  g.fillRect(0, 0, W, H);
+  const rng = window.mulberry32(seed || 1337);
+  const amt = grainAmt === undefined ? 0.06 : grainAmt;
+  // Subtle organic paper tooth + warm vignette (baked once, zero boil!)
+  const count = Math.min(26000, Math.floor((W * H) / 45));
+  for (let i = 0; i < count; i++) {{
+    const x = rng() * W, y = rng() * H;
+    const r = 0.6 + rng() * 1.9;
+    const dark = rng() > 0.48;
+    g.fillStyle = dark ? `rgba(42,32,20,${{(rng() * amt).toFixed(3)}})` : `rgba(255,252,245,${{(rng() * amt * 1.1).toFixed(3)}})`;
+    g.fillRect(x, y, r, r);
+  }}
+  // Fine horizontal/vertical paper fibers
+  g.lineWidth = 0.7;
+  for (let i = 0; i < 320; i++) {{
+    const x = rng() * W, y = rng() * H, len = 10 + rng() * 44, ang = (rng() - 0.5) * 0.45;
+    g.strokeStyle = `rgba(90,72,50,${{(rng() * amt * 0.55).toFixed(3)}})`;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); g.stroke();
+  }}
+  const vig = g.createRadialGradient(W * 0.5, H * 0.46, Math.min(W, H) * 0.25, W * 0.5, H * 0.5, Math.max(W, H) * 0.74);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(1, 'rgba(20,14,8,0.11)');
+  g.fillStyle = vig;
+  g.fillRect(0, 0, W, H);
+  return oc;
+}};
+
+window.sketchLine = function(c, x1, y1, x2, y2, opts) {{
+  opts = opts || {{}};
+  const seed = opts.seed || 7;
+  const rng = window.mulberry32(seed);
+  const passes = opts.passes || 2;
+  const jitter = opts.jitter === undefined ? 1.8 : opts.jitter;
+  const segs = Math.max(4, Math.min(28, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 28)));
+  c.save();
+  c.strokeStyle = opts.color || '#222';
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  for (let p = 0; p < passes; p++) {{
+    c.lineWidth = (opts.width || 2.5) * (p === 0 ? 1 : 0.62);
+    c.globalAlpha = (opts.alpha === undefined ? 1 : opts.alpha) * (p === 0 ? 0.92 : 0.52);
+    c.beginPath();
+    for (let i = 0; i <= segs; i++) {{
+      const u = i / segs;
+      const edge = Math.sin(u * Math.PI);
+      const px = window.lerp(x1, x2, u) + (rng() - 0.5) * jitter * (0.4 + edge);
+      const py = window.lerp(y1, y2, u) + (rng() - 0.5) * jitter * (0.4 + edge);
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }}
+    c.stroke();
+  }}
+  c.restore();
+}};
+
+window.crayonPolygon = function(c, pts, color, opts) {{
+  if (!pts || pts.length < 3) return;
+  opts = opts || {{}};
+  const rng = window.mulberry32(opts.seed || 19);
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {{
+    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+  }}
+  c.save();
+  c.beginPath();
+  c.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0], pts[i][1]);
+  c.closePath();
+  // Soft under-wash
+  c.fillStyle = color;
+  c.globalAlpha = opts.baseAlpha === undefined ? 0.24 : opts.baseAlpha;
+  c.fill();
+  c.clip();
+  // Wax-crayon directional strokes with paper-tooth gaps
+  const ang = opts.angle === undefined ? -0.35 : opts.angle;
+  const gap = Math.max(3, opts.gap || 6.5);
+  const sw = opts.strokeWidth || (gap * 0.92);
+  const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5;
+  const diag = Math.hypot(maxX - minX, maxY - minY) * 0.65 + 12;
+  c.translate(cx, cy);
+  c.rotate(ang);
+  c.strokeStyle = color;
+  c.lineCap = 'round';
+  for (let y = -diag; y <= diag; y += gap) {{
+    const x0 = -diag + rng() * 10;
+    const x1 = diag - rng() * 10;
+    const steps = Math.max(6, Math.ceil((x1 - x0) / 16));
+    c.lineWidth = sw * (0.72 + rng() * 0.48);
+    c.globalAlpha = (opts.alpha === undefined ? 0.78 : opts.alpha) * (0.68 + rng() * 0.32);
+    c.beginPath();
+    let penDown = false;
+    for (let s = 0; s <= steps; s++) {{
+      const u = s / steps;
+      const sx = window.lerp(x0, x1, u);
+      const sy = y + (rng() - 0.5) * (gap * 0.45);
+      // Random paper-tooth dropout gives authentic wax crayon texture!
+      if (rng() < (opts.tooth === undefined ? 0.14 : opts.tooth)) {{
+        penDown = false;
+        continue;
+      }}
+      if (!penDown) {{ c.moveTo(sx, sy); penDown = true; }} else {{ c.lineTo(sx, sy); }}
+    }}
+    c.stroke();
+  }}
+  c.restore();
+  if (opts.outline !== false) {{
+    for (let i = 0; i < pts.length; i++) {{
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      window.sketchLine(c, a[0], a[1], b[0], b[1], {{
+        color: opts.outlineColor || '#262320',
+        width: opts.outlineWidth || 2.6,
+        jitter: 1.9,
+        passes: 2,
+        seed: (opts.seed || 19) + i * 31,
+      }});
+    }}
+  }}
+}};
+
+// --- Safe-Zone Editorial Subtitle Renderer (NEVER overlaps characters, NEVER draws harsh bordered boxes!) ---
+window.drawEditorialSubtitle = function(c, W, H, text, opts) {{
+  if (!text || !String(text).trim()) return;
+  opts = opts || {{}};
+  const dark = opts.dark === true;
+  const alpha = opts.alpha === undefined ? 1 : window.clamp(opts.alpha, 0, 1);
+  if (alpha <= 0.01) return;
+  const unit = Math.min(W, H);
+  const fontSize = Math.round(opts.size || Math.max(20, unit * (W < H ? 0.036 : 0.034)));
+  const fontFamily = opts.font || '"Jost", -apple-system, BlinkMacSystemFont, sans-serif';
+  const maxW = Math.min(W * 0.84, 1120);
+  c.save();
+  c.globalAlpha = alpha;
+  c.font = `${{opts.weight || 600}} ${{fontSize}}px ${{fontFamily}}`;
+  const lines = window.wrapText(c, text, maxW).slice(0, 2);
+  const lineH = Math.round(fontSize * 1.28);
+  const blockH = lines.length * lineH;
+  const safeBottom = Math.round(H * 0.034);
+  const bandTop = H - blockH - safeBottom - Math.round(fontSize * 0.95);
+
+  // Feathered edge-to-edge bottom scrim so text reads effortlessly without ugly bordered rectangles
+  const grad = c.createLinearGradient(0, bandTop - 28, 0, H);
+  const scrimRgb = opts.scrimRgb || (dark ? '10,12,18' : '246,241,232');
+  grad.addColorStop(0, `rgba(${{scrimRgb}},0)`);
+  grad.addColorStop(0.38, `rgba(${{scrimRgb}},0.76)`);
+  grad.addColorStop(1, `rgba(${{scrimRgb}},0.94)`);
+  c.fillStyle = grad;
+  c.fillRect(0, bandTop - 28, W, H - (bandTop - 28));
+
+  c.textAlign = 'center';
+  c.textBaseline = 'top';
+  const startY = H - safeBottom - blockH;
+  const ink = opts.ink || (dark ? '#F5F4F0' : '#1E1D1B');
+  if (dark) {{
+    c.shadowColor = 'rgba(0,0,0,0.65)';
+    c.shadowBlur = 10;
+    c.shadowOffsetY = 2;
+  }}
+  c.fillStyle = ink;
+  for (let i = 0; i < lines.length; i++) {{
+    c.fillText(lines[i], W * 0.5, startY + i * lineH);
+  }}
+  c.restore();
+}};
+
 window.drawKieCard = function(c, idx, x, y, w, h, radius) {{
   const img = window.KIE_IMAGES[idx];
   if (!img || !img.complete || !img.naturalWidth) return false;
@@ -1416,18 +1749,24 @@ window.render = function(t) {{
     _origRender(t, window.ctx, W, H, window.DUR);
   }}
 }};
-if (window.KIE_URLS.length > 0) {{
-  let done = 0;
-  window.KIE_URLS.forEach(src => {{
-    const img = new Image();
-    img.onload = img.onerror = () => {{ done++; if (done >= window.KIE_URLS.length) window.READY = true; }};
-    img.src = src;
-    window.KIE_IMAGES.push(img);
-  }});
-  setTimeout(() => {{ window.READY = true; }}, 4000);
-}} else {{
-  window.READY = true;
-}}
+const _fontsReady = (document.fonts && document.fonts.ready)
+  ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 2500))])
+  : Promise.resolve();
+const _imgsReady = new Promise(resolve => {{
+  if (window.KIE_URLS.length > 0) {{
+    let done = 0;
+    window.KIE_URLS.forEach(src => {{
+      const img = new Image();
+      img.onload = img.onerror = () => {{ done++; if (done >= window.KIE_URLS.length) resolve(); }};
+      img.src = src;
+      window.KIE_IMAGES.push(img);
+    }});
+    setTimeout(resolve, 4000);
+  }} else {{
+    resolve();
+  }}
+}});
+Promise.all([_fontsReady, _imgsReady]).then(() => {{ window.READY = true; }});
 </script>
 </body>
 </html>
@@ -1463,46 +1802,86 @@ if (window.KIE_URLS.length > 0) {{
                 log_message=f"Checkpoint hit: restored verified film.js ({len(saved_film_js)} bytes) — skipping LLM coding.",
             )
         else:
-            reporter.set_step("compose", "in_progress", f"Authoring {style_name} HTML5 render(t) film")
+            reporter.set_step("compose", "in_progress", f"Authoring cinema-grade {style_name} film.js")
             reporter.push(
                 status="building",
                 progress=42,
-                current_stage=f"Hermes Agent authoring {style_name} film code",
-                log_message="Writing deterministic window.render(t) composition & synchronized audio mixer...",
+                current_stage=f"Hermes Agent authoring high-craft {style_name} film",
+                log_message=f"Directing & coding full-craft {style_name} film.js using official STYLE.md, poster reference, and demo techniques...",
             )
 
             if sanitize_api_key(api_key):
+                beats_summary = json.dumps(
+                    [
+                        {
+                            "i": b.get("index"),
+                            "kind": b.get("kind"),
+                            "start": b.get("start"),
+                            "end": b.get("end"),
+                            "caption": b.get("caption"),
+                        }
+                        for b in (timeline_data.get("beats") or [])
+                    ],
+                    ensure_ascii=False,
+                )
                 system_prompt = (
-                    "You are the Hermes Autonomous Code-Film Engineer executing the Lemo-Opuscar skill. "
-                    "Write ONLY a concise, bug-free JavaScript file (`film.js`, ~110–210 lines) defining:\n"
-                    "`window.render = function(t, ctx, W, H, DUR) { ... };`\n"
-                    "ALREADY PROVIDED GLOBALLY (do NOT redeclare HTML/canvas): `ctx`, `W`, `H`, `DUR`, "
-                    "`window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.BEATS` (array of {start, end, kind, headline, caption, metric}), "
-                    "`window.KIE_IMAGES`, `window.drawKieCard(ctx, idx, x, y, w, h, r)`, "
-                    "`mulberry32(seed)`, `clamp(v, lo, hi)`, `easeOutCubic(x)`, `easeInOutQuad(x)`, `wrapText(ctx, text, maxW)`.\n"
-                    "RULES:\n"
-                    "1. Purely deterministic function of `t` (seconds from 0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame.\n"
-                    "2. Faithfully embody the Lemo-Opuscar STYLE.md color palette, typography, characters/illustrations, camera motion, and composition.\n"
-                    "3. Use `window.BEATS` to animate the opening title, distinct visual scenes with bespoke Canvas 2D artwork matching each beat, crisp bottom-left subtitles, and a closing card.\n"
-                    "4. If `window.KIE_IMAGES.length > 0`, call `window.drawKieCard(ctx, idx, ...)` in 1–2 scenes.\n"
-                    "5. Keep code compact, direct, and syntactically valid. Return ONLY JavaScript inside a single ```js ... ``` block."
+                    "You are the Lead Film Director & Generative Visual Artist executing the official Lemo-Opuscar skill.\n"
+                    "Your goal is FESTIVAL-GRADE, MUSEUM-QUALITY procedural animation that visually rivals the attached official "
+                    "Lemo-Opuscar style poster — NEVER flat clip-art, NEVER crude geometric stick-boxes, NEVER floating bordered caption boxes.\n\n"
+                    "Write a rich, modular, syntactically spotless JavaScript file (`film.js`, target **450–850 lines**) defining:\n"
+                    "`window.render = function(t, ctx, W, H, DUR) { ... };`\n\n"
+                    "ALREADY PROVIDED GLOBALLY (do NOT redeclare HTML/canvas):\n"
+                    "- `ctx`, `W`, `H`, `DUR`, `window.TITLE`, `window.SCRIPT`, `window.STYLE_NAME`, `window.BEATS` ([{index,kind,start,end,headline,caption,metric}])\n"
+                    "- `window.KIE_IMAGES`, `window.drawKieCard(ctx, idx, x, y, w, h, r)`\n"
+                    "- Math & camera: `TAU`, `clamp`, `lerp`, `seg(t,a,b)`, `ss`, `eio`, `eo`, `ei`, `back`, `spring`, `env`, `hash`, `vnoise`, `mulberry32(seed)`, `wrapText`\n"
+                    "- Tactile material & typography helpers:\n"
+                    "  * `window.createPaperCanvas(W, H, bgHex, grainAmt, seed)` — pre-bake textured paper/surface ONCE outside render(t)!\n"
+                    "  * `window.sketchLine(ctx, x1, y1, x2, y2, {color, width, jitter, passes, seed, alpha})` — hand-drawn variable-pressure line\n"
+                    "  * `window.crayonPolygon(ctx, pts, color, {angle, gap, strokeWidth, tooth, outline, outlineColor, outlineWidth, seed})` — authentic wax-crayon / colored-pencil textured fill with paper-tooth dropout\n"
+                    "  * `window.drawEditorialSubtitle(ctx, W, H, text, {dark, ink, scrimRgb, font, size, alpha})` — clean bottom safe-zone subtitle with feathered scrim (NO boxes!)\n"
+                    "- Web fonts loaded: `'Patrick Hand'`, `'Caveat'`, `'Jost'`, `'Playfair Display'`, `'JetBrains Mono'`.\n\n"
+                    "NON-NEGOTIABLE ART DIRECTION & CRAFT RULES (DIRECTOR.md §5–§11):\n"
+                    "1. **MATCH THE ATTACHED OFFICIAL STYLE POSTER**: Study its exact physical medium (wax crayon tooth, oil impasto brushstrokes, "
+                    "watercolor blooms, bold hand-drawn ink contours, lighting, color warmth, negative space). Pre-bake offscreen surface textures & stamps "
+                    "ONCE at module init / size change so rendering at 24fps is both lush AND fast with ZERO random frame boil.\n"
+                    "2. **4+ DEPTH LAYERS PER SCENE**: Every scene must compose: (a) rich textured backdrop/sky/atmosphere, (b) distant parallax horizon/architecture/hills, "
+                    "(c) midground world props & storytelling environment, (d) expressive foreground hero character/subject occupying **35%–55% of frame height** "
+                    "with smooth curved anatomy, cast ground shadows, layered clothing/details, and subtle ambient life (wind sway, water shimmer, drifting leaves/dust, breathing).\n"
+                    "3. **BESPOKE SCENE PER BEAT + REAL CAMERA CHOREOGRAPHY**: Write distinct, story-specific compositions for EVERY beat in `window.BEATS` "
+                    "(never repeat one static scene). Use at least 4 camera moves across the film (slow push-in, lateral parallax glide, rising reveal, intimate close-up) "
+                    "and smooth medium-native transitions (zero blank frames).\n"
+                    "4. **SUBTITLE SAFE-ZONE & ZERO OVERLAP**: Keep ALL hero characters, faces, and focal props inside the visual stage (`y` between `0.08*H` and `0.82*H`). "
+                    "Reserve the bottom 15% (`y > 0.85*H`) strictly for subtitles, and ALWAYS render beat captions using `window.drawEditorialSubtitle(ctx, W, H, beat.caption, ...)` "
+                    "matched to the style's palette and font — NEVER draw floating dark-bordered boxes over characters!\n"
+                    "5. **STRICT DETERMINISM**: Pure function of `t` (0 to DUR). NEVER use Date.now(), Math.random(), setInterval, or requestAnimationFrame. "
+                    "If `window.KIE_IMAGES.length > 0`, seamlessly frame them with `window.drawKieCard`.\n"
+                    "6. Return ONLY valid JavaScript inside a single ```js ... ``` block."
+                )
+                demo_block = (
+                    f"\nOFFICIAL STYLE DEMO TECHNIQUE EXCERPTS (study how this style builds texture, strokes & rigs; build a NEW original film):\n{demo_excerpt}\n"
+                    if demo_excerpt
+                    else ""
                 )
                 user_prompt = (
                     f"STYLE: {style_name} ({style_slug})\n"
-                    f"SIZE: {out_w}x{out_h} ({aspect_ratio}) · DURATION: {duration_sec:.1f}s\n"
+                    f"CANVAS SIZE: {out_w}x{out_h} ({aspect_ratio}) · TOTAL DURATION: {duration_sec:.2f}s\n"
                     f"TITLE: {resolved_title}\n"
-                    f"SCRIPT:\n{resolved_script}\n\n"
-                    f"STYLE.md GUIDE:\n{style_md[:2400]}\n\n"
-                    "Write `film.js` implementing `window.render = function(t, ctx, W, H, DUR) { ... }` now."
+                    f"TIMED VOICEOVER BEATS ({len(timeline_data.get('beats') or [])} beats — sync every scene transition to these exact start/end times):\n{beats_summary}\n\n"
+                    f"FULL OFFICIAL STYLE.md GUIDE:\n{style_md}\n"
+                    f"{demo_block}\n"
+                    "Study the attached official style poster image carefully. Now write the complete, high-craft `film.js` (450–850 lines) "
+                    "implementing `window.render = function(t, ctx, W, H, DUR) { ... }`."
                 )
                 raw_js_resp = call_openai_compatible(
                     base_url=base_url,
                     api_key=api_key,
                     model_id=model_id,
-                    max_tokens=16384,
-                    temperature=0.35,
+                    max_tokens=24576,
+                    temperature=0.4,
                     reporter=reporter,
                     phase_label="Hermes Film Coder",
+                    image_data_url=ref_poster_data_url,
+                    reasoning_effort="medium",
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -1518,10 +1897,10 @@ if (window.KIE_URLS.length > 0) {{
                 write_host_index_html([])
                 reporter.push(
                     log_level="success",
-                    log_message=f"Hermes Agent authored custom {style_name} film.js ({len(candidate_js)} bytes).",
+                    log_message=f"Hermes Agent authored full-craft {style_name} film.js ({len(candidate_js)} bytes, {len(candidate_js.splitlines())} lines).",
                 )
 
-            reporter.set_step("compose", "done", "Hermes film code ready")
+            reporter.set_step("compose", "done", "Full-craft film.js ready")
 
             # Fast syntax check + Lemo-Opuscar still.mjs check (with 1 LLM repair pass; no silent fallback!)
             reporter.set_step("verify", "in_progress", "Checking film.js syntax & rendering verification stills")
@@ -1566,13 +1945,13 @@ if (window.KIE_URLS.length > 0) {{
 
             reporter.set_step("verify", "done", "Stills passed zero-error check")
 
-            # STEP 5b: Official Lemo-Opuscar Visual Consistency & Correctness Review (DIRECTOR.md §5, §10, §11)
-            reporter.set_step("review", "in_progress", "Rendering 6-frame contact sheet & auditing visual consistency")
+            # STEP 5b: Official Lemo-Opuscar Side-by-Side Poster & 6-Frame Director Review (DIRECTOR.md §5, §10, §11)
+            reporter.set_step("review", "in_progress", "Auditing 6-frame contact sheet vs. official style poster")
             reporter.push(
                 status="building",
                 progress=53,
-                current_stage="Reviewing rendered frames for visual consistency & layout",
-                log_message="Running Lemo-Opuscar Director review: rendering 6-frame contact sheet & checking palette, legibility, and motion...",
+                current_stage="Reviewing rendered frames against official Lemo-Opuscar poster",
+                log_message="Running Lemo-Opuscar Director review: comparing 6 rendered frames side-by-side against official style poster...",
             )
             review_dir = project_dir / "out" / "review_stills"
             review_ts = [
@@ -1600,7 +1979,11 @@ if (window.KIE_URLS.length > 0) {{
                 timeout=300,
             )
             review_paths = [review_dir / f"rev_{x}.jpg" for x in review_ts]
-            sheet_url, pixel_issues = build_contact_sheet_and_pixel_audit(review_paths, review_ts)
+            sheet_url, pixel_issues = build_contact_sheet_and_pixel_audit(
+                review_paths,
+                review_ts,
+                ref_poster_path=ref_poster_path,
+            )
             vision_issues: list[str] = []
             review_score: int | None = None
 
@@ -1615,39 +1998,48 @@ if (window.KIE_URLS.length > 0) {{
                         reporter=reporter,
                         phase_label="Hermes Visual Reviewer",
                         image_data_url=sheet_url,
+                        reasoning_effort="low",
                         messages=[
                             {
                                 "role": "system",
                                 "content": (
-                                    "You are the Lemo-Opuscar Visual Director auditing a 6-frame contact sheet (DIRECTOR.md §5, §10, §11). "
-                                    "Inspect the image for: (1) blank/solid/broken frames, (2) faithful style/palette match to STYLE.md, "
-                                    "(3) clear readable text with zero subtitle/subject overlap, (4) subject scale & framing (not clipped or tiny), "
-                                    "(5) visual consistency & story progression across all 6 tiles. "
+                                    "You are a strict Lemo-Opuscar Art Director auditing a comparison sheet (DIRECTOR.md §5, §10, §11). "
+                                    "The TOP banner shows the TARGET LEMO-OPUSCAR STYLE REFERENCE poster. Below it are 6 frames (OURS #1–#6) from our film.\n"
+                                    "Grade strictly on:\n"
+                                    "1. Style & Material Fidelity vs. the TOP reference poster (does it match the texture, brush/crayon/ink richness, palette, and artistic craft — or does it look like crude flat clip-art / geometric boxes?).\n"
+                                    "2. Subtitle Placement & Legibility: AUTOMATICALLY FAIL (passed=false) if ANY subtitle overlaps a character, face, or focal prop, OR uses an ugly floating bordered box instead of a clean bottom safe-zone!\n"
+                                    "3. Staging, Anatomy & Depth: hero subjects should fill 35–55% height, sit above y=0.82*H, have expressive curved forms, cast shadows, and 4+ depth layers.\n"
+                                    "4. Scene Progression: distinct camera framing & story beats across #1–#6 with zero blank/broken frames.\n"
                                     'Return ONLY compact JSON: {"passed": boolean, "score": 1-10, "issues": [string]}. '
-                                    "Set passed=false ONLY for real visual defects that materially hurt quality."
+                                    "Set passed=false whenever score < 8 OR any real visual/overlap/craft flaw is visible."
                                 ),
                             },
                             {
                                 "role": "user",
                                 "content": (
                                     f"STYLE: {style_name} ({style_slug}) · TITLE: {resolved_title} · SIZE: {size_flag}\n"
-                                    f"STYLE.md EXCERPT:\n{style_md[:1200]}\n"
+                                    f"STYLE.md EXCERPT:\n{style_md[:2200]}\n"
                                     f"AUTOMATED PIXEL CHECKS: {json.dumps(pixel_issues)}\n"
-                                    "Audit this 6-frame contact sheet and return JSON."
+                                    "Compare OURS #1–#6 ruthlessly against the TOP target poster and return JSON."
                                 ),
                             },
                         ],
                     )
                     rev_obj = extract_json_block(rev_raw)
                     review_score = int(rev_obj.get("score")) if rev_obj.get("score") is not None else None
-                    if not bool(rev_obj.get("passed", True)):
-                        raw_iss = rev_obj.get("issues") or []
-                        vision_issues = [str(i).strip() for i in raw_iss if str(i).strip()][:5]
+                    raw_iss = rev_obj.get("issues") or []
+                    needs_polish = (not bool(rev_obj.get("passed", True))) or (review_score is not None and review_score < 8)
+                    if needs_polish:
+                        vision_issues = [str(i).strip() for i in raw_iss if str(i).strip()][:6]
+                        if not vision_issues:
+                            vision_issues = [
+                                f"Overall visual craft scored {review_score}/10 vs. target {style_name} poster — elevate texture, anatomy, layered depth, and clean bottom safe-zone subtitles."
+                            ]
                     reporter.push(
                         log_level="success" if not vision_issues else "warn",
                         log_message=(
                             f"Visual Director review score: {review_score or '-'}/10 — "
-                            + ("passed consistency & correctness check!" if not vision_issues else f"found {len(vision_issues)} visual issue(s) to polish.")
+                            + ("passed cinema-grade check!" if not vision_issues else f"found {len(vision_issues)} visual craft issue(s) to upgrade.")
                         ),
                     )
                 except Exception as exc:
@@ -1659,7 +2051,7 @@ if (window.KIE_URLS.length > 0) {{
             if all_review_issues and sanitize_api_key(api_key) and (project_dir / "film.js").exists():
                 reporter.push(
                     log_level="warn",
-                    log_message=f"Applying 1 Lemo-Opuscar polish pass to fix {len(all_review_issues)} visual issue(s): {'; '.join(all_review_issues)[:240]}",
+                    log_message=f"Applying visual-guided Lemo-Opuscar polish pass ({len(all_review_issues)} issue(s)): {'; '.join(all_review_issues)[:240]}",
                 )
                 prev_js = (project_dir / "film.js").read_text(encoding="utf-8")
                 try:
@@ -1667,24 +2059,32 @@ if (window.KIE_URLS.length > 0) {{
                         base_url=base_url,
                         api_key=api_key,
                         model_id=model_id,
-                        max_tokens=16384,
-                        temperature=0.25,
+                        max_tokens=24576,
+                        temperature=0.3,
                         reporter=reporter,
                         phase_label="Hermes Visual Polish",
+                        image_data_url=sheet_url,
+                        reasoning_effort="medium",
                         messages=[
                             {
                                 "role": "system",
                                 "content": (
-                                    "You are the Hermes Code-Film Engineer performing the Lemo-Opuscar DIRECTOR.md §11 single fix round. "
-                                    "Fix every listed visual/consistency issue in `film.js` while keeping `window.render = function(t, ctx, W, H, DUR)` "
-                                    "100% deterministic, syntactically valid, and faithful to STYLE.md. Return ONLY the complete fixed JS inside ```js ... ```."
+                                    "You are the Lead Lemo-Opuscar Film Engineer performing a VISUAL-GUIDED DIRECTOR.md §11 overhaul/polish pass.\n"
+                                    "Look closely at the attached comparison sheet: TOP is the official target style poster, BOTTOM is our current rendered frames (#1–#6).\n"
+                                    "Fix EVERY listed visual, texture, anatomy, composition, and subtitle-overlap issue so OURS #1–#6 genuinely match the artistic quality, "
+                                    "tactile material craft, and clean bottom safe-zone subtitles (`window.drawEditorialSubtitle`) of the target style!\n"
+                                    "Keep `window.render = function(t, ctx, W, H, DUR)` 100% deterministic and syntactically valid. Return ONLY the complete upgraded JS inside ```js ... ```."
                                 ),
                             },
                             {
                                 "role": "user",
                                 "content": (
+                                    f"STYLE: {style_name} ({style_slug})\n"
                                     f"VISUAL ISSUES TO FIX:\n- " + "\n- ".join(all_review_issues) + "\n\n"
-                                    f"CURRENT film.js:\n{prev_js[:18000]}"
+                                    "REMINDERS:\n"
+                                    "- Move ALL hero characters/subjects cleanly above y=0.82*H and use `window.drawEditorialSubtitle(ctx, W, H, text, ...)` at the bottom safe strip (NO bordered boxes!).\n"
+                                    "- Elevate surface textures (`createPaperCanvas`, `crayonPolygon`, `sketchLine`, multi-layer depth, expressive curves & shadows) to rival the TOP target poster.\n\n"
+                                    f"CURRENT film.js:\n{prev_js[:45000]}"
                                 ),
                             },
                         ],
@@ -1694,7 +2094,10 @@ if (window.KIE_URLS.length > 0) {{
                         (project_dir / "film.js").write_text(polished_js, encoding="utf-8")
                         rc_p, out_p = verify_film_once()
                         if rc_p == 0:
-                            reporter.push(log_level="success", log_message="Visual polish round passed zero-error still verification!")
+                            reporter.push(
+                                log_level="success",
+                                log_message=f"Visual-guided polish pass verified cleanly ({len(polished_js)} bytes, {len(polished_js.splitlines())} lines)!",
+                            )
                         else:
                             (project_dir / "film.js").write_text(prev_js, encoding="utf-8")
                             reporter.push(log_level="warn", log_message=f"Polish pass had a JS error ({out_p[-160:].strip()}); kept verified film.js.")
@@ -1702,7 +2105,7 @@ if (window.KIE_URLS.length > 0) {{
                     (project_dir / "film.js").write_text(prev_js, encoding="utf-8")
                     reporter.push(log_level="warn", log_message=f"Visual polish pass skipped ({str(exc)[:140]}); kept verified film.js.")
 
-            review_summary = f"Score {review_score}/10" if review_score else ("Polished & verified" if all_review_issues else "6-frame check passed")
+            review_summary = f"Score {review_score}/10 · Polished" if (review_score and all_review_issues) else (f"Score {review_score}/10" if review_score else "6-frame check passed")
             reporter.set_step("review", "done", review_summary)
 
             verified_js_text = (project_dir / "film.js").read_text(encoding="utf-8") if (project_dir / "film.js").exists() else ""

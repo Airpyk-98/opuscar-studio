@@ -130,6 +130,12 @@ export const PROVIDER_PRESETS = [
     ],
   },
   {
+    name: 'Kie.ai GPT-6 (Codex)',
+    baseUrl: 'https://api.kie.ai/codex/v1/responses',
+    defaultModel: 'gpt-6.2-sol',
+    models: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-5.6-luna'],
+  },
+  {
     name: 'Kie.ai Chat',
     baseUrl: 'https://api.kie.ai/openai/v1/responses',
     defaultModel: 'deepseek-v4-1-flash',

@@ -421,7 +421,12 @@ app.post('/api/github/check', verifyUser, async (req, res) => {
 function isResponsesApiUrl(baseUrl) {
   const u = String(baseUrl || '').trim().toLowerCase().replace(/\/+$/, '');
   if (u.endsWith('/responses')) return true;
-  if (u.includes('api.kie.ai/openai') || u.includes('api.kie.ai/grok') || u.includes('api.kie.ai/xai')) {
+  if (
+    u.includes('api.kie.ai/openai') ||
+    u.includes('api.kie.ai/codex') ||
+    u.includes('api.kie.ai/grok') ||
+    u.includes('api.kie.ai/xai')
+  ) {
     return !u.endsWith('/chat/completions');
   }
   return false;
