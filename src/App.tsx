@@ -13,6 +13,7 @@ import {
   Activity,
   Clapperboard,
   FileText,
+  Maximize2,
   Moon,
   Play,
   Search,
@@ -22,6 +23,7 @@ import {
   Sun,
   Type,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   auth,
@@ -32,7 +34,7 @@ import {
   signInWithGoogle,
   signOutUser,
 } from './firebase';
-import { LEMO_CATEGORIES, LEMO_STYLES } from './data/lemoStyles';
+import { LEMO_CATEGORIES, LEMO_STYLES, type LemoStyle } from './data/lemoStyles';
 import { getLowestPriceKieModel, KIE_MODELS } from './data/kieModels';
 import { LiveJobMonitor } from './components/LiveJobMonitor';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -113,6 +115,7 @@ export function App() {
   const [styleSlug, setStyleSlug] = useState('stick-explainer');
   const [styleSearch, setStyleSearch] = useState('');
   const [styleCategory, setStyleCategory] = useState<string>('Featured');
+  const [previewStyle, setPreviewStyle] = useState<LemoStyle | null>(null);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [durationSec, setDurationSec] = useState<number>(30);
   const [quality, setQuality] = useState<VideoQuality>('1080p24');
@@ -135,6 +138,15 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (!previewStyle) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewStyle(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewStyle]);
 
   // Auth, Scoped Firestore Listeners & Encrypted Account Credentials Sync
   useEffect(() => {
@@ -900,6 +912,53 @@ export function App() {
                   <span style={{ color: 'var(--blue)' }}>{selectedStyle.name}</span>
                 </div>
 
+                {/* Selected Style Preview Strip (Tap thumbnail or Zoom for full poster) */}
+                <div className="selected-style-bar">
+                  <button
+                    type="button"
+                    className="selected-style-thumb-btn"
+                    onClick={() => setPreviewStyle(selectedStyle)}
+                    title={`Inspect ${selectedStyle.name} full preview`}
+                    style={{
+                      background: `linear-gradient(135deg, ${selectedStyle.swatches[0]}, ${selectedStyle.swatches[1]})`,
+                    }}
+                  >
+                    <img
+                      src={`/style-thumbs/${selectedStyle.slug}.webp`}
+                      alt={`${selectedStyle.name} official style preview`}
+                      width={320}
+                      height={180}
+                      decoding="async"
+                    />
+                  </button>
+                  <div className="selected-style-info">
+                    <div className="selected-style-title-row">
+                      <span className="selected-style-title">{selectedStyle.name}</span>
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          color: selectedStyle.needsImageGen ? 'var(--orange)' : 'var(--green)',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {selectedStyle.needsImageGen ? '✦ Kie.ai' : 'Pure Code'}
+                      </span>
+                    </div>
+                    <span className="selected-style-demo">
+                      {selectedStyle.category} · Demo: &ldquo;{selectedStyle.demo}&rdquo;
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="style-preview-zoom-btn"
+                    onClick={() => setPreviewStyle(selectedStyle)}
+                  >
+                    <Maximize2 size={13} />
+                    Zoom
+                  </button>
+                </div>
+
                 <div className="style-search-row">
                   <div className="search-wrap">
                     <Search size={15} className="search-icon" />
@@ -940,23 +999,35 @@ export function App() {
                         className={`style-tile ${isSel ? 'selected' : ''}`}
                         onClick={() => setStyleSlug(st.slug)}
                       >
-                        <div className="swatch-strip">
-                          {st.swatches.map((hex, idx) => (
-                            <span key={idx} className="swatch-dot" style={{ background: hex }} />
-                          ))}
-                          {st.needsImageGen ? (
-                            <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 700, color: 'var(--orange)' }}>
-                              ✦ Kie.ai
-                            </span>
-                          ) : (
-                            <span style={{ marginLeft: 'auto', fontSize: 10, fontWeight: 600, color: 'var(--green)' }}>
-                              Pure Code
-                            </span>
-                          )}
+                        <div
+                          className="style-thumb-wrap"
+                          style={{
+                            background: `linear-gradient(135deg, ${st.swatches[0]}, ${st.swatches[1]})`,
+                          }}
+                        >
+                          <img
+                            src={`/style-thumbs/${st.slug}.webp`}
+                            alt={`${st.name} preview`}
+                            width={320}
+                            height={180}
+                            loading="lazy"
+                            decoding="async"
+                            className="style-thumb-img"
+                          />
+                          <span className={`style-thumb-badge ${st.needsImageGen ? 'kie' : ''}`}>
+                            {st.needsImageGen ? '✦ Kie.ai' : 'Pure Code'}
+                          </span>
                         </div>
-                        <div className="style-tile-name">{st.name}</div>
+                        <div className="style-tile-name" title={st.name}>
+                          {st.name}
+                        </div>
                         <div className="style-tile-meta">
-                          <span>{st.category}</span>
+                          <span className="style-tile-cat">{st.category}</span>
+                          <div className="swatch-strip" aria-hidden="true">
+                            {st.swatches.map((hex, idx) => (
+                              <span key={idx} className="swatch-dot" style={{ background: hex }} />
+                            ))}
+                          </div>
                         </div>
                       </button>
                     );
@@ -1331,6 +1402,91 @@ export function App() {
           setTab('productions');
         }}
       />
+
+      {/* Full-Resolution Official Lemo-Opuscar Style Poster Lightbox */}
+      {previewStyle && (
+        <div
+          className="poster-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${previewStyle.name} full preview`}
+          onClick={() => setPreviewStyle(null)}
+        >
+          <div className="poster-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="poster-lightbox-media"
+              style={{
+                backgroundImage: `url(/style-thumbs/${previewStyle.slug}.webp)`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+              }}
+            >
+              <img
+                src={`/api/style-poster/${previewStyle.slug}`}
+                alt={`${previewStyle.name} official Lemo-Opuscar poster`}
+                className="poster-lightbox-img"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (!img.dataset.fallback) {
+                    img.dataset.fallback = '1';
+                    img.src = `/style-thumbs/${previewStyle.slug}.webp`;
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="poster-lightbox-close"
+                aria-label="Close style preview"
+                onClick={() => setPreviewStyle(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="poster-lightbox-footer">
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 15, color: 'var(--ink)' }}>{previewStyle.name}</strong>
+                  <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>{previewStyle.zh}</span>
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 700,
+                      color: previewStyle.needsImageGen ? 'var(--orange)' : 'var(--green)',
+                    }}
+                  >
+                    {previewStyle.needsImageGen ? '✦ Uses Kie.ai Images' : 'Pure Code (No Image Credits)'}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 3 }}>
+                  {previewStyle.category} · Official Lemo-Opuscar Demo: &ldquo;{previewStyle.demo}&rdquo;
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div className="swatch-strip" aria-label="Style palette">
+                  {previewStyle.swatches.map((hex, idx) => (
+                    <span
+                      key={idx}
+                      className="swatch-dot"
+                      style={{ background: hex, width: 14, height: 14 }}
+                      title={hex}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="chip-btn active"
+                  onClick={() => {
+                    setStyleSlug(previewStyle.slug);
+                    setPreviewStyle(null);
+                  }}
+                >
+                  Use Style
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

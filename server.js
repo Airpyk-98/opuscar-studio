@@ -165,6 +165,41 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// Same-origin cached proxy for full-resolution official Lemo-Opuscar style posters (used only on tap-to-zoom)
+const stylePosterCache = new Map();
+app.get('/api/style-poster/:slug', async (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(slug) || slug.length > 64) {
+    return res.status(400).send('Invalid style slug');
+  }
+  const cached = stylePosterCache.get(slug);
+  if (cached) {
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(cached);
+  }
+  try {
+    const upstream = await fetch(
+      `https://raw.githubusercontent.com/lemomo-ai/lemo-opuscar/main/styles/${slug}/poster.jpg`,
+      { signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'OpuscarStudio/1.0' } }
+    );
+    if (!upstream.ok) {
+      return res.redirect(302, `/style-thumbs/${slug}.webp`);
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (stylePosterCache.size >= 24) {
+      const oldestKey = stylePosterCache.keys().next().value;
+      if (oldestKey) stylePosterCache.delete(oldestKey);
+    }
+    stylePosterCache.set(slug, buf);
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(buf);
+  } catch {
+    return res.redirect(302, `/style-thumbs/${slug}.webp`);
+  }
+});
+
 // --- Encrypted Account Credentials Vault (server-only /userCredentials/{uid}) ---
 
 function deriveVaultKey(uid) {
@@ -1353,8 +1388,15 @@ app.post('/api/runner/update', verifyGithubOidc, async (req, res) => {
   }
 });
 
-// Serve built SPA static assets
+// Serve built SPA static assets (with immutable cache for pre-generated 7KB WebP style thumbnails)
 const distDir = path.join(__dirname, 'dist');
+app.use(
+  '/style-thumbs',
+  express.static(path.join(distDir, 'style-thumbs'), {
+    maxAge: '30d',
+    immutable: true,
+  })
+);
 app.use(express.static(distDir));
 app.get('*', (_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
