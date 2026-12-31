@@ -1,7 +1,18 @@
 export type CreationMode = 'ai_auto' | 'title_only' | 'title_and_script';
 export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 export type VideoQuality = '720p24' | '1080p24' | '1080p30' | '1080p60';
-export type VoiceMode = 'auto' | 'silent';
+export type VoiceMode = 'auto' | 'music_only' | 'silent';
+
+export const KOKORO_VOICES = [
+  { id: 'af_heart', label: 'Heart · US Female (Warm & Natural)' },
+  { id: 'af_bella', label: 'Bella · US Female (Clear Explainer)' },
+  { id: 'am_michael', label: 'Michael · US Male (Documentary)' },
+  { id: 'am_adam', label: 'Adam · US Male (Deep Storyteller)' },
+  { id: 'bf_emma', label: 'Emma · UK Female (Crisp Editorial)' },
+  { id: 'bm_george', label: 'George · UK Male (Classic Narrator)' },
+  { id: 'af_nova', label: 'Nova · US Female (Energetic)' },
+  { id: 'am_fenrir', label: 'Fenrir · US Male (Dramatic)' },
+] as const;
 
 export interface PlanStep {
   id: string;
@@ -36,6 +47,7 @@ export interface VideoJob {
   durationSec: number;
   quality: VideoQuality;
   voiceMode: VoiceMode;
+  ttsVoice?: string;
   providerName: string;
   baseUrl?: string;
   modelId: string;

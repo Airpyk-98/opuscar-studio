@@ -82,11 +82,12 @@ class LiveReporter:
             {"id": "init", "label": "Initialize Runner & Pre-Cached Lemo-Opuscar Stack", "status": "done", "detail": "Dependencies restored", "updatedAt": utc_now()},
             {"id": "skill", "label": "Load Lemo-Opuscar Style Guide & Rules", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "script", "label": "Plan Title, Script & Shot Timeline", "status": "pending", "detail": "", "updatedAt": utc_now()},
+            {"id": "tts", "label": "Generate Offline Voiceover (Kokoro-82M)", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "compose", "label": "Hermes Agent: Author Deterministic Film Code", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "verify", "label": "Syntax Check & Render Key Stills", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "review", "label": "Visual Consistency & Correctness Review", "status": "pending", "detail": "", "updatedAt": utc_now()},
-            {"id": "audio", "label": "Synthesize Soundtrack & Cues", "status": "pending", "detail": "", "updatedAt": utc_now()},
-            {"id": "render", "label": "Capture Frames & Master Audio (-14 LUFS)", "status": "pending", "detail": "", "updatedAt": utc_now()},
+            {"id": "audio", "label": "Mix Voiceover & Ducked Soundtrack", "status": "pending", "detail": "", "updatedAt": utc_now()},
+            {"id": "render", "label": "Capture Frames & Compact Web MP4 (-14 LUFS)", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "upload", "label": "Upload Final MP4 & Poster to Hugging Face", "status": "pending", "detail": "", "updatedAt": utc_now()},
         ]
 
@@ -762,6 +763,293 @@ def run_cmd_with_heartbeat(
     return proc.returncode, "".join(output_lines[-200:])
 
 
+KOKORO_VALID_VOICES = {
+    "af_heart",
+    "af_bella",
+    "af_nova",
+    "af_sky",
+    "af_sarah",
+    "af_nicole",
+    "am_michael",
+    "am_adam",
+    "am_fenrir",
+    "am_echo",
+    "am_liam",
+    "bf_emma",
+    "bf_isabella",
+    "bm_george",
+    "bm_daniel",
+    "bm_lewis",
+    "zf_xiaoxiao",
+    "zm_yunxi",
+}
+
+
+def synthesize_kokoro_voiceover(
+    *,
+    project_dir: Path,
+    timeline_data: dict[str, Any],
+    tts_voice: str,
+    requested_duration: float,
+    reporter: LiveReporter,
+) -> tuple[dict[str, Any], float, int]:
+    """
+    Runs Lemo-Opuscar's offline Kokoro-82M neural TTS (core/tts/tts.py) on every narration beat,
+    then re-times timeline.json beats to exact spoken WAV durations so subtitles and scenes stay
+    100% locked to the narrator's voice.
+    """
+    voice = tts_voice if tts_voice in KOKORO_VALID_VOICES else "af_heart"
+    beats = timeline_data.get("beats") or []
+    voice_dir = project_dir / "out" / "voice"
+    voice_dir.mkdir(parents=True, exist_ok=True)
+
+    cjk_re = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+    lines: list[dict[str, Any]] = []
+    beat_id_map: dict[int, str] = {}
+
+    for idx, b in enumerate(beats):
+        if b.get("kind") != "scene":
+            continue
+        raw_text = str(b.get("caption") or b.get("headline") or "").strip()
+        clean_text = re.sub(r"[*_`#]+", "", raw_text)
+        clean_text = re.sub(r"\s+", " ", clean_text).strip()
+        if not clean_text:
+            continue
+        bid = f"b{idx:03d}"
+        beat_id_map[idx] = bid
+        if cjk_re.search(clean_text):
+            line_lang = "cmn"
+            line_voice = voice if voice.startswith(("zf_", "zm_")) else "zf_xiaoxiao"
+        else:
+            line_lang = "en-gb" if voice.startswith(("bf_", "bm_")) else "en-us"
+            line_voice = voice if not voice.startswith(("zf_", "zm_")) else "af_heart"
+        lines.append(
+            {
+                "id": bid,
+                "text": clean_text,
+                "voice": line_voice,
+                "speed": 0.96,
+                "lang": line_lang,
+            }
+        )
+
+    if not lines:
+        return timeline_data, requested_duration, 0
+
+    lines_json = voice_dir / "lines.json"
+    lines_json.write_text(json.dumps(lines, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    tts_timeout = max(300, min(3600, int(requested_duration * 2.5)))
+    rc_t, out_t = run_cmd(
+        [str(LEMO_HOME / ".venv/bin/python"), "core/tts/tts.py", str(lines_json), str(voice_dir)],
+        cwd=LEMO_HOME,
+        timeout=tts_timeout,
+    )
+    if rc_t != 0 and voice != "af_heart":
+        reporter.push(
+            log_level="warn",
+            log_message=f"Kokoro voice '{voice}' failed ({out_t[-180:].strip()}); retrying with default 'af_heart'...",
+        )
+        for item in lines:
+            if item["lang"] != "cmn":
+                item["voice"] = "af_heart"
+                item["lang"] = "en-us"
+        lines_json.write_text(json.dumps(lines, ensure_ascii=False, indent=2), encoding="utf-8")
+        rc_t, out_t = run_cmd(
+            [str(LEMO_HOME / ".venv/bin/python"), "core/tts/tts.py", str(lines_json), str(voice_dir)],
+            cwd=LEMO_HOME,
+            timeout=tts_timeout,
+        )
+
+    dur_file = voice_dir / "dur.json"
+    if rc_t != 0 or not dur_file.exists():
+        raise RuntimeError(f"Kokoro-82M offline TTS failed: {out_t[-400:].strip()}")
+
+    dur_map = json.loads(dur_file.read_text(encoding="utf-8"))
+    intro_dur = min(2.4, max(1.6, requested_duration * 0.07))
+    outro_dur = 2.2
+    cursor = 0.0
+    clips_synced = 0
+
+    for idx, b in enumerate(beats):
+        kind = b.get("kind")
+        if kind == "title":
+            b["start"] = 0.0
+            b["end"] = round(intro_dur, 2)
+            cursor = intro_dur
+        elif kind == "scene":
+            bid = beat_id_map.get(idx)
+            wav_rel = f"out/voice/{bid}.wav" if bid else ""
+            wav_abs = project_dir / wav_rel if wav_rel else None
+            if bid and bid in dur_map and wav_abs and wav_abs.exists():
+                clip_dur = max(0.4, float(dur_map[bid]))
+                lead_in = 0.12
+                breath_pad = 0.36
+                b["start"] = round(cursor, 2)
+                b["voiceStart"] = round(cursor + lead_in, 3)
+                b["voiceDur"] = round(clip_dur, 3)
+                b["voiceFile"] = wav_rel
+                seg_dur = lead_in + clip_dur + breath_pad
+                b["end"] = round(cursor + seg_dur, 2)
+                cursor += seg_dur
+                clips_synced += 1
+            else:
+                orig_dur = max(2.0, float(b.get("end", 0.0)) - float(b.get("start", 0.0)))
+                b["start"] = round(cursor, 2)
+                b["end"] = round(cursor + orig_dur, 2)
+                cursor += orig_dur
+        elif kind == "outro":
+            b["start"] = round(cursor, 2)
+            b["end"] = round(cursor + outro_dur, 2)
+            cursor += outro_dur
+
+    synced_duration = max(8.0, min(1500.0, round(cursor, 2)))
+    timeline_data["duration"] = synced_duration
+    timeline_data["beats"] = beats
+    (project_dir / "timeline.json").write_text(json.dumps(timeline_data, indent=2), encoding="utf-8")
+    return timeline_data, synced_duration, clips_synced
+
+
+def master_and_mux_compact_mp4(
+    *,
+    video_raw: Path,
+    mix_wav: Path,
+    final_mp4: Path,
+    fps: int,
+    timeout: int,
+    reporter: LiveReporter,
+    silent_audio: bool = False,
+) -> None:
+    """
+    Compact Web MP4 Mastering & Mux:
+    - ZERO synthetic temporal film grain (avoids 8-10x H.264 bloat on 2D/vector animations)
+    - 2-pass EBU R128 loudness mastering (-14 LUFS, -1.5 dBTP true-peak guard) when audio is present
+    - H.264 Main/High yuv420p @ CRF 23, preset medium, 128k AAC 48kHz, +faststart (~3-6 MB/min @ 720p)
+    """
+    audio_filter = "aresample=48000"
+    if not silent_audio:
+        rc_m, out_m = run_cmd(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-nostats",
+                "-i",
+                str(mix_wav),
+                "-af",
+                "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+                "-f",
+                "null",
+                "-",
+            ],
+            cwd=LEMO_HOME,
+            timeout=min(timeout, 600),
+        )
+        measured: dict[str, Any] = {}
+        if rc_m == 0:
+            m = re.search(r"\{\s*\"input_i\".*?\}", out_m, flags=re.S)
+            if m:
+                try:
+                    measured = json.loads(m.group(0))
+                except Exception:
+                    measured = {}
+        try:
+            in_i = float(measured.get("input_i", "-99"))
+            in_tp = float(measured.get("input_tp", "-99"))
+            in_lra = float(measured.get("input_lra", "0"))
+            in_thresh = float(measured.get("input_thresh", "-99"))
+            off = float(measured.get("target_offset", "0"))
+            if -70.0 < in_i <= 0.0 and all(abs(v) < 1000 for v in (in_i, in_tp, in_lra, in_thresh, off)):
+                audio_filter = (
+                    f"loudnorm=I=-14:TP=-1.5:LRA=11:"
+                    f"measured_I={in_i:.2f}:measured_TP={in_tp:.2f}:"
+                    f"measured_LRA={in_lra:.2f}:measured_thresh={in_thresh:.2f}:"
+                    f"offset={off:.2f}:linear=true,"
+                    "alimiter=limit=0.8414:attack=10:release=150:level=disabled,"
+                    "aresample=48000"
+                )
+            else:
+                audio_filter = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+        except Exception:
+            audio_filter = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_raw),
+        "-i",
+        str(mix_wav),
+        "-filter_complex",
+        f"[0:v]fps={fps},format=yuv420p[v];[1:a]{audio_filter}[a]",
+        "-map",
+        "[v]",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "23",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-r",
+        str(fps),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ac",
+        "1",
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        str(final_mp4),
+    ]
+    rc_enc, out_enc = run_cmd(cmd, cwd=LEMO_HOME, timeout=timeout)
+    if rc_enc != 0 or not final_mp4.exists() or final_mp4.stat().st_size == 0:
+        reporter.push(
+            log_level="warn",
+            log_message=f"2-pass compact mux note ({out_enc[-180:].strip()}); retrying direct compact H.264/AAC encode...",
+        )
+        rc_fb, out_fb = run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(video_raw),
+                "-i",
+                str(mix_wav),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "medium",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(final_mp4),
+            ],
+            cwd=LEMO_HOME,
+            timeout=timeout,
+        )
+        if rc_fb != 0 or not final_mp4.exists() or final_mp4.stat().st_size == 0:
+            raise RuntimeError(f"Compact MP4 mux failed: {out_fb[-400:]}")
+
+
 def upload_to_huggingface(mp4_path: Path, poster_path: Path | None, job_id: str, slug: str, reporter: LiveReporter) -> dict[str, Any]:
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN secret is missing from GitHub Actions repository secrets.")
@@ -1000,7 +1288,9 @@ def main():
             shutil.rmtree(project_dir)
         project_dir.mkdir(parents=True, exist_ok=True)
 
-        # Scaffold timeline.json (with pre-timed beats) and mix.py (audio mixer)
+        # Scaffold timeline.json (with pre-timed beats) and mix.py (voiceover + auto-ducked audio mixer)
+        voice_mode = (job.get("voiceMode") or "auto").strip()
+        tts_voice = (job.get("ttsVoice") or "af_heart").strip()
         timeline_data = write_fallback_film(
             project_dir=project_dir,
             title=resolved_title,
@@ -1010,6 +1300,37 @@ def main():
             duration_sec=duration_sec,
             kie_images=[],
         )
+
+        # STEP 3.5: Offline Neural Voiceover (Kokoro-82M) + Exact Beat-to-Voice Timing Sync
+        voice_clips_count = 0
+        if voice_mode == "auto":
+            reporter.set_step("tts", "in_progress", f"Synthesizing narration ({tts_voice})")
+            reporter.push(
+                status="planning",
+                progress=38,
+                current_stage=f"Generating offline voiceover ({tts_voice})",
+                log_message=f"Running Kokoro-82M offline TTS ({tts_voice}) on script beats and locking timeline to spoken durations...",
+            )
+            timeline_data, synced_dur, voice_clips_count = synthesize_kokoro_voiceover(
+                project_dir=project_dir,
+                timeline_data=timeline_data,
+                tts_voice=tts_voice,
+                requested_duration=duration_sec,
+                reporter=reporter,
+            )
+            duration_sec = synced_dur
+            reporter.set_step("tts", "done", f"{voice_clips_count} clips · {duration_sec:.1f}s ({tts_voice})")
+            reporter.push(
+                status="planning",
+                progress=40,
+                current_stage=f"Voiceover locked ({voice_clips_count} beats · {duration_sec:.1f}s)",
+                log_level="success",
+                log_message=f"Kokoro-82M offline voiceover ready: {voice_clips_count} spoken beats synced to {duration_sec:.1f}s total runtime.",
+            )
+        else:
+            skip_label = "Visual Only" if voice_mode == "silent" else "Music Only"
+            reporter.set_step("tts", "done", f"Skipped ({skip_label})")
+
         beats_json = json.dumps(timeline_data.get("beats") or [])
 
         def write_host_index_html(kie_asset_paths: list[str]):
@@ -1441,15 +1762,27 @@ if (window.KIE_URLS.length > 0) {{
                 poster_path = cand
                 break
 
-        # STEP 6: Synthesize audio soundtrack (or clean silent track for Visual Only mode — chunked for 20-min safety!)
-        voice_mode = (job.get("voiceMode") or "auto").strip()
+        # STEP 6: Mix Kokoro voiceover + auto-ducked soundtrack (or music-only / silent — chunked for 20-min safety!)
         audio_timeout = max(300, int(duration_sec))
-        reporter.set_step("audio", "in_progress", "Creating silent audio track" if voice_mode == "silent" else "Generating synchronized procedural soundtrack")
+        if voice_mode == "silent":
+            audio_detail = "Creating silent audio track"
+            audio_stage = "Preparing silent audio track"
+            audio_log = "Creating silent track for Visual Only mode..."
+        elif voice_clips_count > 0:
+            audio_detail = f"Mixing {voice_clips_count} voice clips + ducked soundtrack"
+            audio_stage = "Mixing Kokoro voiceover & ducked soundtrack"
+            audio_log = f"Running mix.py to blend {voice_clips_count} Kokoro-82M voice clips over auto-ducked soundtrack..."
+        else:
+            audio_detail = "Generating synchronized procedural soundtrack"
+            audio_stage = "Synthesizing soundtrack & beat cues"
+            audio_log = "Running mix.py to synthesize instrumental soundtrack synchronized to timeline..."
+
+        reporter.set_step("audio", "in_progress", audio_detail)
         reporter.push(
             status="rendering",
             progress=62,
-            current_stage="Preparing audio track" if voice_mode == "silent" else "Synthesizing soundtrack & beat cues",
-            log_message="Creating silent track for Visual Only mode..." if voice_mode == "silent" else "Running mix.py to synthesize soundtrack synchronized to timeline...",
+            current_stage=audio_stage,
+            log_message=audio_log,
         )
         if voice_mode == "silent":
             (project_dir / "out").mkdir(parents=True, exist_ok=True)
@@ -1462,9 +1795,14 @@ if (window.KIE_URLS.length > 0) {{
             rc_a, out_a = run_cmd([str(LEMO_HOME / ".venv/bin/python"), str(project_dir / "mix.py")], cwd=LEMO_HOME, timeout=audio_timeout)
         if rc_a != 0:
             raise RuntimeError(f"Audio synthesis failed: {out_a[-300:]}")
-        reporter.set_step("audio", "done", "Silent track ready" if voice_mode == "silent" else "mix.wav ready")
+        audio_done_detail = (
+            "Silent track ready"
+            if voice_mode == "silent"
+            else (f"Voiceover ({voice_clips_count} clips) + ducked mix ready" if voice_clips_count > 0 else "Instrumental mix.wav ready")
+        )
+        reporter.set_step("audio", "done", audio_done_detail)
 
-        # STEP 7: Render full frame sequence + mux with Lemo-Opuscar (4 parallel workers + dynamic 20m timeouts + live heartbeats)
+        # STEP 7: Render full frame sequence + Compact Web MP4 mastering (-14 LUFS, grain off, CRF 23, 128k AAC)
         total_frames = max(1, int(round(duration_sec * fps)))
         render_timeout = max(1800, min(10800, int(duration_sec * 8)))
         mux_timeout = max(900, min(3600, int(duration_sec * 2)))
@@ -1473,7 +1811,7 @@ if (window.KIE_URLS.length > 0) {{
             status="rendering",
             progress=68,
             current_stage=f"Capturing {total_frames} frames ({size_flag} @ {fps}fps)",
-            log_message=f"Starting Lemo-Opuscar 4-worker headless Chromium capture ({duration_sec:.0f}s · {total_frames} frames @ {fps}fps, {size_flag})...",
+            log_message=f"Starting Lemo-Opuscar 4-worker headless Chromium capture ({duration_sec:.1f}s · {total_frames} frames @ {fps}fps, {size_flag})...",
         )
 
         video_raw = project_dir / "out" / "video.mp4"
@@ -1504,51 +1842,20 @@ if (window.KIE_URLS.length > 0) {{
         reporter.push(
             status="rendering",
             progress=84,
-            current_stage="Mastering audio (-14 LUFS) & muxing final MP4",
-            log_message="Frame capture finished! Mastering audio and muxing final MP4 via Lemo-Opuscar mux.sh...",
+            current_stage="Mastering audio (-14 LUFS) & encoding Compact Web MP4",
+            log_message="Frame capture finished! Mastering audio (-14 LUFS) and encoding Compact Web MP4 (grain off, H.264 CRF 23, 128k AAC)...",
         )
 
         final_mp4 = project_dir / f"{safe_slug}.mp4"
-        rc_m, out_m = run_cmd(
-            ["sh", "core/render/mux.sh", str(video_raw), str(project_dir / "out/mix.wav"), str(final_mp4), str(fps), "1"],
-            cwd=LEMO_HOME,
+        master_and_mux_compact_mp4(
+            video_raw=video_raw,
+            mix_wav=project_dir / "out" / "mix.wav",
+            final_mp4=final_mp4,
+            fps=fps,
             timeout=mux_timeout,
+            reporter=reporter,
+            silent_audio=(voice_mode == "silent"),
         )
-        if rc_m != 0 or not final_mp4.exists() or final_mp4.stat().st_size == 0:
-            reporter.push(
-                log_level="warn",
-                log_message=f"mux.sh reported issue ({out_m[-220:].strip()}); using direct FFmpeg H.264/AAC faststart mux contingency.",
-            )
-            rc_fb, out_fb = run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(video_raw),
-                    "-i",
-                    str(project_dir / "out/mix.wav"),
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "20",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "160k",
-                    "-shortest",
-                    "-movflags",
-                    "+faststart",
-                    str(final_mp4),
-                ],
-                cwd=LEMO_HOME,
-                timeout=mux_timeout,
-            )
-            if rc_fb != 0 or not final_mp4.exists():
-                raise RuntimeError(f"FFmpeg fallback mux failed: {out_fb[-400:]}")
 
         # Extract crisp poster frame from finished MP4 if still.mjs didn't save one
         poster_jpg = project_dir / "out" / "poster.jpg"
@@ -1561,7 +1868,7 @@ if (window.KIE_URLS.length > 0) {{
             poster_path = poster_jpg
 
         size_mb = final_mp4.stat().st_size / (1024 * 1024)
-        reporter.set_step("render", "done", f"Rendered {size_mb:.2f} MB MP4")
+        reporter.set_step("render", "done", f"Rendered {size_mb:.2f} MB Compact MP4")
 
         # STEP 8: Upload to Hugging Face
         reporter.set_step("upload", "in_progress", f"Uploading to {HF_DATASET_REPO}")

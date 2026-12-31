@@ -40,6 +40,7 @@ import { LiveJobMonitor } from './components/LiveJobMonitor';
 import { SettingsPanel } from './components/SettingsPanel';
 import { AccountLibrarySheet } from './components/AccountLibrarySheet';
 import {
+  KOKORO_VOICES,
   PROVIDER_PRESETS,
   type AspectRatio,
   type CreationMode,
@@ -120,6 +121,13 @@ export function App() {
   const [durationSec, setDurationSec] = useState<number>(30);
   const [quality, setQuality] = useState<VideoQuality>('1080p24');
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('auto');
+  const [ttsVoice, setTtsVoice] = useState<string>(() => {
+    try {
+      return localStorage.getItem('opuscar_tts_voice') || 'af_heart';
+    } catch {
+      return 'af_heart';
+    }
+  });
 
   // Settings & Account-Saved Credentials
   const [settings, setSettings] = useState<UserStudioSettings>(DEFAULT_SETTINGS);
@@ -329,6 +337,7 @@ export function App() {
           durationSec,
           quality,
           voiceMode,
+          ttsVoice,
           providerName: settings.providerName,
           baseUrl: settings.baseUrl,
           modelId: settings.modelId,
@@ -1117,14 +1126,24 @@ export function App() {
                   </div>
 
                   <div className="field-group">
-                    <div className="field-label">Audio & Score</div>
+                    <div className="field-label">
+                      <span>Voiceover &amp; Audio</span>
+                      <span className="field-hint">Kokoro-82M offline TTS · Compact Web MP4</span>
+                    </div>
                     <div className="segmented">
                       <button
                         type="button"
                         className={`seg-btn ${voiceMode === 'auto' ? 'active' : ''}`}
                         onClick={() => setVoiceMode('auto')}
                       >
-                        Auto Soundtrack
+                        Voice + Music
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${voiceMode === 'music_only' ? 'active' : ''}`}
+                        onClick={() => setVoiceMode('music_only')}
+                      >
+                        Music Only
                       </button>
                       <button
                         type="button"
@@ -1135,6 +1154,33 @@ export function App() {
                       </button>
                     </div>
                   </div>
+
+                  {voiceMode === 'auto' && (
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="tts-voice-select">
+                        <span>Narrator Voice (Kokoro-82M)</span>
+                        <span className="field-hint">100% offline · Auto-ducks music</span>
+                      </label>
+                      <select
+                        id="tts-voice-select"
+                        className="ios-select"
+                        value={ttsVoice}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setTtsVoice(v);
+                          try {
+                            localStorage.setItem('opuscar_tts_voice', v);
+                          } catch {}
+                        }}
+                      >
+                        {KOKORO_VOICES.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
                   {hasAnyKieKey && (
                     <div className="field-group">
@@ -1195,6 +1241,16 @@ export function App() {
                   <div className="engine-row">
                     <span>Style</span>
                     <strong>{selectedStyle.name}</strong>
+                  </div>
+                  <div className="engine-row">
+                    <span>Voiceover</span>
+                    <strong style={{ color: voiceMode === 'auto' ? 'var(--green)' : 'var(--ink-secondary)' }}>
+                      {voiceMode === 'auto'
+                        ? `Kokoro-82M · ${(KOKORO_VOICES.find((v) => v.id === ttsVoice)?.label || ttsVoice).split('·')[0].trim()}`
+                        : voiceMode === 'music_only'
+                        ? 'Music Only'
+                        : 'Visual Only'}
+                    </strong>
                   </div>
                   <div className="engine-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

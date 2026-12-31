@@ -145,11 +145,12 @@ function initialPlanSteps(dispatchMode) {
     },
     { id: 'skill', label: 'Load Lemo-Opuscar Style Guide & Rules', status: 'pending', detail: '', updatedAt: ts },
     { id: 'script', label: 'Plan Title, Script & Shot Timeline', status: 'pending', detail: '', updatedAt: ts },
+    { id: 'tts', label: 'Generate Offline Voiceover (Kokoro-82M)', status: 'pending', detail: '', updatedAt: ts },
     { id: 'compose', label: 'Hermes Agent: Author Deterministic Film Code', status: 'pending', detail: '', updatedAt: ts },
     { id: 'verify', label: 'Syntax Check & Render Key Stills', status: 'pending', detail: '', updatedAt: ts },
     { id: 'review', label: 'Visual Consistency & Correctness Review', status: 'pending', detail: '', updatedAt: ts },
-    { id: 'audio', label: 'Synthesize Soundtrack & Cues', status: 'pending', detail: '', updatedAt: ts },
-    { id: 'render', label: 'Capture Frames & Master Audio (-14 LUFS)', status: 'pending', detail: '', updatedAt: ts },
+    { id: 'audio', label: 'Mix Voiceover & Ducked Soundtrack', status: 'pending', detail: '', updatedAt: ts },
+    { id: 'render', label: 'Capture Frames & Compact Web MP4 (-14 LUFS)', status: 'pending', detail: '', updatedAt: ts },
     { id: 'upload', label: 'Upload Final MP4 & Poster to Hugging Face', status: 'pending', detail: '', updatedAt: ts },
   ];
 }
@@ -723,7 +724,9 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
     const quality = ['720p24', '1080p24', '1080p30', '1080p60'].includes(body.quality)
       ? body.quality
       : '1080p24';
-    const voiceMode = ['auto', 'silent'].includes(body.voiceMode) ? body.voiceMode : 'auto';
+    const voiceMode = ['auto', 'music_only', 'silent'].includes(body.voiceMode) ? body.voiceMode : 'auto';
+    const rawTtsVoice = String(body.ttsVoice || 'af_heart').trim().slice(0, 32);
+    const ttsVoice = /^[a-z]{2}_[a-z0-9_]+$/.test(rawTtsVoice) ? rawTtsVoice : 'af_heart';
     const providerName = String(body.providerName || 'NVIDIA NIM').trim().slice(0, 64);
     const baseUrl = String(body.baseUrl || 'https://integrate.api.nvidia.com/v1').trim().slice(0, 256);
     const modelId = String(body.modelId || 'nvidia/nemotron-3.5-lightning-30b-a3b').trim().slice(0, 140);
@@ -797,7 +800,7 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
       ts,
       level: 'info',
       stage: 'queued',
-      message: `Task logged (${styleName} · ${aspectRatio} · ${durationSec}s · ${quality}). Preparing GitHub Actions dispatch...`,
+      message: `Task logged (${styleName} · ${aspectRatio} · ${durationSec}s · ${quality}${voiceMode === 'auto' ? ` · Kokoro ${ttsVoice}` : ''}). Preparing GitHub Actions dispatch...`,
     };
 
     const jobDoc = {
@@ -817,6 +820,7 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
       durationSec,
       quality,
       voiceMode,
+      ttsVoice,
       providerName,
       baseUrl,
       modelId,
@@ -1284,6 +1288,7 @@ async function performClaim(jobId, githubRunId, githubRunUrl) {
     durationSec: job.durationSec,
     quality: job.quality,
     voiceMode: job.voiceMode,
+    ttsVoice: job.ttsVoice || 'af_heart',
     providerName: job.providerName,
     modelId: job.modelId,
     kieEnabled: job.kieEnabled,

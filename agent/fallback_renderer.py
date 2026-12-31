@@ -514,7 +514,7 @@ if (DATA.kieImages && DATA.kieImages.length > 0) {{
 """
     (project_dir / "index.html").write_text(html, encoding="utf-8")
 
-    # Procedural ambient + cue audio mixer (chunked float32 streaming: <5 MB RAM even for 20-minute videos!)
+    # Chunked voiceover + auto-ducked ambient soundtrack mixer (<15 MB RAM even for 20-minute narrated films!)
     mix_py = """#!/usr/bin/env python3
 import json
 import math
@@ -526,8 +526,8 @@ HERE = Path(__file__).resolve().parent
 DATA = json.loads((HERE / "timeline.json").read_text(encoding="utf-8"))
 DUR = float(DATA.get("duration", 15.0))
 SR = 44100
-N = int(DUR * SR)
-CHUNK = SR * 10  # 10-second chunks (~1.7 MB RAM peak)
+N = max(1, int(round(DUR * SR)))
+CHUNK = SR * 10  # 10-second chunks
 
 out_dir = HERE / "out"
 out_dir.mkdir(parents=True, exist_ok=True)
@@ -539,25 +539,84 @@ notes = [523.25, 587.33, 659.25, 783.99, 880.00]
 fi = min(int(0.6 * SR), N)
 fo = min(int(0.8 * SR), N)
 
+
+def load_voice_mono_44k(wav_path: Path, np_mod):
+    try:
+        import soundfile as sf
+        audio, in_sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
+    except Exception:
+        with wave.open(str(wav_path), "rb") as w:
+            in_sr = w.getframerate()
+            ch = w.getnchannels()
+            raw = w.readframes(w.getnframes())
+            audio = np_mod.frombuffer(raw, dtype="<i2").astype(np_mod.float32) / 32768.0
+            if ch > 1:
+                audio = audio.reshape(-1, ch).mean(axis=1)
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1).astype(np_mod.float32)
+    audio = np_mod.asarray(audio, dtype=np_mod.float32)
+    if len(audio) == 0:
+        return audio
+    if in_sr != SR:
+        try:
+            from scipy.signal import resample_poly
+            g = math.gcd(SR, int(in_sr))
+            audio = resample_poly(audio, SR // g, int(in_sr) // g).astype(np_mod.float32)
+        except Exception:
+            new_len = max(1, int(round(len(audio) * (SR / float(in_sr)))))
+            x_old = np_mod.linspace(0.0, 1.0, len(audio), dtype=np_mod.float64)
+            x_new = np_mod.linspace(0.0, 1.0, new_len, dtype=np_mod.float64)
+            audio = np_mod.interp(x_new, x_old, audio).astype(np_mod.float32)
+    # Gentle per-clip peak guard
+    pk = float(np_mod.max(np_mod.abs(audio)))
+    if pk > 0.92:
+        audio = audio * (0.92 / pk)
+    return audio
+
+
 with wave.open(str(out_wav), "wb") as wf:
     wf.setnchannels(1)
     wf.setsampwidth(2)
     wf.setframerate(SR)
     try:
         import numpy as np
+
         beat_events = []
+        voice_events = []
         for idx, b in enumerate(beats):
             i0 = int(float(b.get("start", 0.0)) * SR)
             if 0 <= i0 < N:
                 beat_events.append((i0, min(N, i0 + int(0.65 * SR)), notes[idx % len(notes)]))
+            vfile = b.get("voiceFile")
+            if vfile:
+                vpath = HERE / vfile
+                if vpath.exists():
+                    v0 = max(0, int(round(float(b.get("voiceStart", b.get("start", 0.0))) * SR)))
+                    vdur = float(b.get("voiceDur", max(0.2, float(b.get("end", 0.0)) - float(b.get("start", 0.0)))))
+                    v1 = min(N, v0 + int(round((vdur + 0.5) * SR)))
+                    voice_events.append((v0, v1, vpath))
+
+        has_voice = len(voice_events) > 0
+        # Keep music subtle underneath narration; fuller when instrumental-only
+        music_gain = 0.70 if has_voice else 1.0
+        chime_gain = 0.035 if has_voice else 0.16
+        duck_floor = 0.22  # ~ -13 dB ducking while narrator speaks
+        duck_pre = int(0.14 * SR)
+        duck_post = int(0.28 * SR)
+        smooth_win = int(0.08 * SR)
+
+        # Tiny cache so clips spanning a 10s chunk boundary aren't decoded twice
+        clip_cache = {}
 
         for start in range(0, N, CHUNK):
             end = min(N, start + CHUNK)
+            clen = end - start
             t = np.arange(start, end, dtype=np.float64) / SR
-            sig = np.zeros(end - start, dtype=np.float32)
+            bg = np.zeros(clen, dtype=np.float32)
             for idx, f in enumerate(freqs):
                 lfo = 0.72 + 0.28 * np.sin(2.0 * math.pi * (0.14 + idx * 0.05) * t + idx)
-                sig += ((0.045 / (1.0 + idx * 0.2)) * lfo * np.sin(2.0 * math.pi * f * t)).astype(np.float32)
+                bg += ((0.045 / (1.0 + idx * 0.2)) * lfo * np.sin(2.0 * math.pi * f * t)).astype(np.float32)
+            bg *= music_gain
 
             for b0, b1, note_f in beat_events:
                 if b1 <= start or b0 >= end:
@@ -566,8 +625,54 @@ with wave.open(str(out_wav), "wb") as wf:
                 o1 = min(b1, end)
                 lt = (np.arange(o0 - b0, o1 - b0, dtype=np.float64) / SR)
                 env = np.exp(-lt * 6.5) * np.minimum(1.0, lt / 0.008)
-                chime = 0.16 * env * (np.sin(2.0 * math.pi * note_f * lt) + 0.3 * np.sin(2.0 * math.pi * note_f * 2.0 * lt))
-                sig[o0 - start : o1 - start] += chime.astype(np.float32)
+                chime = chime_gain * env * (np.sin(2.0 * math.pi * note_f * lt) + 0.3 * np.sin(2.0 * math.pi * note_f * 2.0 * lt))
+                bg[o0 - start : o1 - start] += chime.astype(np.float32)
+
+            voice_sig = np.zeros(clen, dtype=np.float32)
+            speech_active = np.zeros(clen, dtype=np.float32)
+
+            active_keys = set()
+            for v0, v1, vpath in voice_events:
+                if (v1 + duck_post) <= start or (v0 - duck_pre) >= end:
+                    continue
+                key = str(vpath)
+                active_keys.add(key)
+                if key not in clip_cache:
+                    clip_cache[key] = load_voice_mono_44k(vpath, np)
+                clip = clip_cache[key]
+                real_v1 = v0 + len(clip)
+
+                # Mark ducking region (pre/post padded around actual clip length)
+                d0 = max(start, v0 - duck_pre)
+                d1 = min(end, real_v1 + duck_post)
+                if d1 > d0:
+                    speech_active[d0 - start : d1 - start] = 1.0
+
+                # Add voice samples overlapping this chunk
+                o0 = max(start, v0)
+                o1 = min(end, real_v1)
+                if o1 > o0:
+                    voice_sig[o0 - start : o1 - start] += clip[o0 - v0 : o1 - v0] * 0.94
+
+            # Evict finished voice clips to keep RAM tiny on 20-minute films
+            for k in list(clip_cache.keys()):
+                if k not in active_keys:
+                    del clip_cache[k]
+
+            if has_voice:
+                target_gain = 1.0 - (1.0 - duck_floor) * speech_active
+                # Fast O(N) moving-average smoothing via cumsum for pop-free ducking
+                if smooth_win > 1 and clen > smooth_win:
+                    pad_l = smooth_win // 2
+                    pad_r = smooth_win - 1 - pad_l
+                    padded = np.pad(target_gain, (pad_l, pad_r), mode="edge")
+                    cs = np.cumsum(np.insert(padded, 0, 0.0))
+                    duck_env = ((cs[smooth_win:] - cs[:-smooth_win]) / float(smooth_win)).astype(np.float32)
+                else:
+                    duck_env = target_gain
+                sig = bg * duck_env + voice_sig
+            else:
+                sig = bg
 
             if start < fi:
                 f_end = min(end, fi)
@@ -576,9 +681,10 @@ with wave.open(str(out_wav), "wb") as wf:
                 f_start = max(start, N - fo)
                 sig[f_start - start : end - start] *= ((N - np.arange(f_start, end, dtype=np.float32)) / max(1, fo))
 
-            np.clip(sig, -0.85, 0.85, out=sig)
+            np.clip(sig, -0.92, 0.92, out=sig)
             wf.writeframes((sig * 32767.0).astype("<i2").tobytes())
-    except Exception:
+    except Exception as exc:
+        print("mix.py numpy path fallback:", exc)
         for start in range(0, N, SR * 2):
             end = min(N, start + SR * 2)
             samples = [
@@ -587,7 +693,8 @@ with wave.open(str(out_wav), "wb") as wf:
             ]
             wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
 
-print("Wrote", out_wav)
+print("Wrote", out_wav, f"(voice_clips={len(voice_events) if 'voice_events' in locals() else 0})")
 """
     (project_dir / "mix.py").write_text(mix_py, encoding="utf-8")
     return timeline
+

@@ -114,7 +114,7 @@ jobs:
           fi
           sha256sum "$LEMO_OPUSCAR_HOME/package.json" "$LEMO_OPUSCAR_HOME/requirements.txt" > /tmp/lemo-deps.sha256
 
-      - name: Cache pre-installed Lemo-Opuscar dependencies (Node, Playwright Chromium, Python venv)
+      - name: Cache pre-installed Lemo-Opuscar dependencies (Node, Playwright Chromium, Python venv, Kokoro-82M TTS)
         if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
         id: cache-lemo
         uses: actions/cache@v4
@@ -124,11 +124,12 @@ jobs:
             /home/runner/lemo-opuscar/.venv
             ~/.cache/ms-playwright
             /home/runner/lemo-opuscar/core/tts
-          key: lemo-opuscar-deps-v2-${{ hashFiles('/tmp/lemo-deps.sha256') }}
+          key: lemo-opuscar-deps-v3-kokoro-${{ hashFiles('/tmp/lemo-deps.sha256') }}
           restore-keys: |
+            lemo-opuscar-deps-v3-kokoro-
             lemo-opuscar-deps-v2-
 
-      - name: Ensure Lemo-Opuscar dependencies & Playwright browser ready
+      - name: Ensure Lemo-Opuscar dependencies, Playwright browser & Kokoro-82M TTS ready
         if: github.event_name != 'schedule' || steps.precheck.outputs.has_job == 'true'
         run: |
           cd "$LEMO_OPUSCAR_HOME"
@@ -144,6 +145,13 @@ jobs:
             .venv/bin/python -m pip install --quiet --upgrade pip
             .venv/bin/python -m pip install --quiet -r requirements.txt huggingface_hub requests pillow numpy
             touch .venv/.lemo-core-ok
+          fi
+          if [ ! -f .venv/.lemo-kokoro-ok ]; then
+            .venv/bin/python -m pip install --quiet kokoro-onnx soundfile
+            touch .venv/.lemo-kokoro-ok
+          fi
+          if [ ! -f core/tts/kokoro-v1.0.onnx ] || [ ! -f core/tts/voices-v1.0.bin ]; then
+            sh tools/fetch.sh voice
           fi
           # Ensure runner helper packages exist in system python too
           python3 -m pip install --quiet huggingface_hub requests
