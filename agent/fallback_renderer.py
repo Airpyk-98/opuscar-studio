@@ -57,8 +57,8 @@ def split_script_to_beats(title: str, script: str, duration_sec: float) -> list[
         parts = [p.strip() for p in re.split(r"[,;—–]+", clean) if p.strip()]
         if len(parts) >= 3:
             raw_sentences = parts
-    # Cap beats so each beat has at least ~2.5s of screen time
-    max_beats = max(3, min(14, int(duration_sec / 3.0)))
+    # Scale beats smoothly from short clips up to 20-minute (1200s) productions (~5–10s per beat)
+    max_beats = max(3, min(240, int(duration_sec / 5.0)))
     if len(raw_sentences) > max_beats:
         chunk_size = math.ceil(len(raw_sentences) / max_beats)
         merged = []
@@ -514,11 +514,10 @@ if (DATA.kieImages && DATA.kieImages.length > 0) {{
 """
     (project_dir / "index.html").write_text(html, encoding="utf-8")
 
-    # Procedural ambient + cue audio mixer (pure Python + numpy + scipy/wave)
+    # Procedural ambient + cue audio mixer (chunked float32 streaming: <5 MB RAM even for 20-minute videos!)
     mix_py = """#!/usr/bin/env python3
 import json
 import math
-import os
 import struct
 import wave
 from pathlib import Path
@@ -528,53 +527,66 @@ DATA = json.loads((HERE / "timeline.json").read_text(encoding="utf-8"))
 DUR = float(DATA.get("duration", 15.0))
 SR = 44100
 N = int(DUR * SR)
-
-try:
-    import numpy as np
-    t = np.arange(N, dtype=np.float64) / SR
-    # Warm minimalist ambient pad (C major 9th chord, gentle swell)
-    freqs = [130.81, 196.00, 246.94, 293.66, 329.63]
-    sig = np.zeros(N, dtype=np.float64)
-    for idx, f in enumerate(freqs):
-        lfo = 0.72 + 0.28 * np.sin(2 * math.pi * (0.14 + idx * 0.05) * t + idx)
-        sig += (0.045 / (1 + idx * 0.2)) * lfo * np.sin(2 * math.pi * f * t)
-
-    # Soft kalimba-like plucked chime at every scene beat
-    for idx, b in enumerate(DATA.get("beats", [])):
-        st = float(b.get("start", 0.0))
-        i0 = int(st * SR)
-        if 0 <= i0 < N:
-            note_f = [523.25, 587.33, 659.25, 783.99, 880.00][idx % 5]
-            seg_len = min(int(0.65 * SR), N - i0)
-            lt = np.arange(seg_len, dtype=np.float64) / SR
-            env = np.exp(-lt * 6.5) * np.minimum(1.0, lt / 0.008)
-            sig[i0:i0 + seg_len] += 0.16 * env * (
-                np.sin(2 * math.pi * note_f * lt) + 0.3 * np.sin(2 * math.pi * note_f * 2.0 * lt)
-            )
-
-    # Smooth fade-in and fade-out
-    fi = min(int(0.6 * SR), N)
-    fo = min(int(0.8 * SR), N)
-    sig[:fi] *= np.linspace(0.0, 1.0, fi)
-    sig[N - fo:] *= np.linspace(1.0, 0.0, fo)
-    sig = np.clip(sig, -0.85, 0.85)
-    pcm = (sig * 32767.0).astype("<i2").tobytes()
-except Exception:
-    samples = []
-    for i in range(N):
-        ti = i / SR
-        v = 0.09 * math.sin(2 * math.pi * 220.0 * ti) + 0.05 * math.sin(2 * math.pi * 330.0 * ti)
-        samples.append(int(max(-0.8, min(0.8, v)) * 32767))
-    pcm = struct.pack(f"<{N}h", *samples)
+CHUNK = SR * 10  # 10-second chunks (~1.7 MB RAM peak)
 
 out_dir = HERE / "out"
 out_dir.mkdir(parents=True, exist_ok=True)
 out_wav = out_dir / "mix.wav"
+
+beats = DATA.get("beats", [])
+freqs = [130.81, 196.00, 246.94, 293.66, 329.63]
+notes = [523.25, 587.33, 659.25, 783.99, 880.00]
+fi = min(int(0.6 * SR), N)
+fo = min(int(0.8 * SR), N)
+
 with wave.open(str(out_wav), "wb") as wf:
     wf.setnchannels(1)
     wf.setsampwidth(2)
     wf.setframerate(SR)
-    wf.writeframes(pcm)
+    try:
+        import numpy as np
+        beat_events = []
+        for idx, b in enumerate(beats):
+            i0 = int(float(b.get("start", 0.0)) * SR)
+            if 0 <= i0 < N:
+                beat_events.append((i0, min(N, i0 + int(0.65 * SR)), notes[idx % len(notes)]))
+
+        for start in range(0, N, CHUNK):
+            end = min(N, start + CHUNK)
+            t = np.arange(start, end, dtype=np.float64) / SR
+            sig = np.zeros(end - start, dtype=np.float32)
+            for idx, f in enumerate(freqs):
+                lfo = 0.72 + 0.28 * np.sin(2.0 * math.pi * (0.14 + idx * 0.05) * t + idx)
+                sig += ((0.045 / (1.0 + idx * 0.2)) * lfo * np.sin(2.0 * math.pi * f * t)).astype(np.float32)
+
+            for b0, b1, note_f in beat_events:
+                if b1 <= start or b0 >= end:
+                    continue
+                o0 = max(b0, start)
+                o1 = min(b1, end)
+                lt = (np.arange(o0 - b0, o1 - b0, dtype=np.float64) / SR)
+                env = np.exp(-lt * 6.5) * np.minimum(1.0, lt / 0.008)
+                chime = 0.16 * env * (np.sin(2.0 * math.pi * note_f * lt) + 0.3 * np.sin(2.0 * math.pi * note_f * 2.0 * lt))
+                sig[o0 - start : o1 - start] += chime.astype(np.float32)
+
+            if start < fi:
+                f_end = min(end, fi)
+                sig[: f_end - start] *= (np.arange(start, f_end, dtype=np.float32) / max(1, fi))
+            if end > N - fo:
+                f_start = max(start, N - fo)
+                sig[f_start - start : end - start] *= ((N - np.arange(f_start, end, dtype=np.float32)) / max(1, fo))
+
+            np.clip(sig, -0.85, 0.85, out=sig)
+            wf.writeframes((sig * 32767.0).astype("<i2").tobytes())
+    except Exception:
+        for start in range(0, N, SR * 2):
+            end = min(N, start + SR * 2)
+            samples = [
+                int(max(-0.8, min(0.8, 0.09 * math.sin(2 * math.pi * 220.0 * (i / SR)) + 0.05 * math.sin(2 * math.pi * 330.0 * (i / SR)))) * 32767)
+                for i in range(start, end)
+            ]
+            wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
 print("Wrote", out_wav)
 """
     (project_dir / "mix.py").write_text(mix_py, encoding="utf-8")

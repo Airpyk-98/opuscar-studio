@@ -6,6 +6,8 @@ full Lemo-Opuscar skill execution, optional Kie.ai image asset generation, multi
 recovery & contingency plans, and Hugging Face dataset upload.
 """
 
+import base64
+import io
 import json
 import os
 import re
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -80,7 +83,8 @@ class LiveReporter:
             {"id": "skill", "label": "Load Lemo-Opuscar Style Guide & Rules", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "script", "label": "Plan Title, Script & Shot Timeline", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "compose", "label": "Hermes Agent: Author Deterministic Film Code", "status": "pending", "detail": "", "updatedAt": utc_now()},
-            {"id": "verify", "label": "Render Style Stills & Self-Check Frames", "status": "pending", "detail": "", "updatedAt": utc_now()},
+            {"id": "verify", "label": "Syntax Check & Render Key Stills", "status": "pending", "detail": "", "updatedAt": utc_now()},
+            {"id": "review", "label": "Visual Consistency & Correctness Review", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "audio", "label": "Synthesize Soundtrack & Cues", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "render", "label": "Capture Frames & Master Audio (-14 LUFS)", "status": "pending", "detail": "", "updatedAt": utc_now()},
             {"id": "upload", "label": "Upload Final MP4 & Poster to Hugging Face", "status": "pending", "detail": "", "updatedAt": utc_now()},
@@ -224,6 +228,7 @@ def call_openai_compatible(
     temperature: float = 0.45,
     reporter: LiveReporter | None = None,
     phase_label: str = "LLM",
+    image_data_url: str | None = None,
 ) -> str:
     clean_base = base_url.rstrip("/")
     use_responses = _is_responses_api(clean_base)
@@ -256,15 +261,12 @@ def call_openai_compatible(
     if use_responses:
         sys_chunks = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
         input_items = []
-        for m in messages:
-            if m.get("role") == "system":
-                continue
-            input_items.append(
-                {
-                    "role": m.get("role", "user"),
-                    "content": [{"type": "input_text", "text": str(m.get("content", ""))}],
-                }
-            )
+        non_sys = [m for m in messages if m.get("role") != "system"]
+        for idx_m, m in enumerate(non_sys):
+            parts: list[dict[str, Any]] = [{"type": "input_text", "text": str(m.get("content", ""))}]
+            if image_data_url and idx_m == len(non_sys) - 1:
+                parts.append({"type": "input_image", "image_url": image_data_url})
+            input_items.append({"role": m.get("role", "user"), "content": parts})
         payload: dict[str, Any] = {
             "model": model_id,
             "stream": True,
@@ -282,9 +284,23 @@ def call_openai_compatible(
         use_disable_thinking = is_nvidia and any(
             k in model_lower for k in ("nemotron-3.5", "nemotron-3-", "qwen", "glm-5", "kimi", "deepseek")
         )
+        chat_msgs: list[dict[str, Any]] = []
+        for idx_m, m in enumerate(messages):
+            if image_data_url and idx_m == len(messages) - 1 and m.get("role") == "user":
+                chat_msgs.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": str(m.get("content", ""))},
+                            {"type": "image_url", "image_url": {"url": image_data_url}},
+                        ],
+                    }
+                )
+            else:
+                chat_msgs.append(m)
         payload = {
             "model": model_id,
-            "messages": messages,
+            "messages": chat_msgs,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
@@ -514,16 +530,15 @@ def generate_kie_images(
     if not kie_api_key or not prompts:
         return [], []
     out_dir.mkdir(parents=True, exist_ok=True)
-    saved_rel: list[str] = []
-    remote_urls: list[str] = []
     headers = {"Authorization": f"Bearer {kie_api_key}", "Content-Type": "application/json"}
+    selected_prompts = prompts[:2]
+    reporter.push(
+        log_message=f"Kie.ai ({kie_model}): generating {len(selected_prompts)} illustration(s) in parallel...",
+        current_stage="Generating Kie.ai visual assets in parallel",
+    )
 
-    for idx, prompt in enumerate(prompts[:2], start=1):
+    def _run_one(idx: int, prompt: str) -> tuple[int, str, str]:
         try:
-            reporter.push(
-                log_message=f"Kie.ai ({kie_model}): creating illustration {idx}/{min(2, len(prompts))}...",
-                current_stage="Generating Kie.ai visual assets",
-            )
             create_r = requests.post(
                 "https://api.kie.ai/api/v1/jobs/createTask",
                 headers=headers,
@@ -539,15 +554,15 @@ def generate_kie_images(
             if create_r.status_code >= 400:
                 reporter.push(
                     log_level="warn",
-                    log_message=f"Kie.ai createTask returned {create_r.status_code}; falling back to procedural Lemo-Opuscar visuals.",
+                    log_message=f"Kie.ai asset {idx} createTask returned {create_r.status_code}; skipping.",
                 )
-                return saved_rel, remote_urls
+                return idx, "", ""
             cj = create_r.json()
             task_id = (cj.get("data") or {}).get("taskId") or cj.get("taskId")
             if not task_id:
-                continue
+                return idx, "", ""
             img_url = None
-            for _ in range(24):
+            for _ in range(36):
                 time.sleep(3)
                 pr = requests.get(
                     f"https://api.kie.ai/api/v1/jobs/recordInfo?taskId={task_id}",
@@ -574,11 +589,21 @@ def generate_kie_images(
                 if ir.status_code == 200 and ir.content:
                     fname = f"kie_{idx}.png"
                     (out_dir / fname).write_bytes(ir.content)
-                    saved_rel.append(f"assets/{fname}")
-                    remote_urls.append(img_url)
                     reporter.push(log_level="success", log_message=f"Saved Kie.ai asset {fname}")
+                    return idx, f"assets/{fname}", img_url
         except Exception as exc:
             reporter.push(log_level="warn", log_message=f"Kie.ai asset {idx} skipped ({exc}); continuing with procedural artwork.")
+        return idx, "", ""
+
+    results: list[tuple[int, str, str]] = []
+    with ThreadPoolExecutor(max_workers=len(selected_prompts)) as pool:
+        futs = [pool.submit(_run_one, idx, prompt) for idx, prompt in enumerate(selected_prompts, start=1)]
+        for f in as_completed(futs):
+            results.append(f.result())
+
+    results.sort(key=lambda r: r[0])
+    saved_rel = [r[1] for r in results if r[1]]
+    remote_urls = [r[2] for r in results if r[2]]
     return saved_rel, remote_urls
 
 
@@ -601,6 +626,76 @@ def download_cached_kie_images(urls: list[str], out_dir: Path, reporter: LiveRep
     return saved_rel
 
 
+def build_contact_sheet_and_pixel_audit(
+    still_paths: list[Path],
+    timestamps: list[float],
+) -> tuple[str | None, list[str]]:
+    """
+    Lemo-Opuscar DIRECTOR.md §5 & §11 helper:
+    1) Automated pixel audit for blank/solid frames and frozen consecutive scenes.
+    2) Builds a compact 3x2 labeled JPEG contact sheet as a base64 data URL for multimodal visual review.
+    """
+    issues: list[str] = []
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None, issues
+
+    imgs: list[tuple[float, Any, Any]] = []
+    for ts, p in zip(timestamps, still_paths):
+        if not p.exists():
+            issues.append(f"Missing rendered still at t={ts:.1f}s")
+            continue
+        im = Image.open(p).convert("RGB")
+        arr = np.asarray(im, dtype=np.float32)
+        std_val = float(arr.std())
+        if std_val < 4.5:
+            issues.append(f"Frame at t={ts:.1f}s appears blank or solid-color (pixel std={std_val:.1f}).")
+        imgs.append((ts, im, arr))
+
+    # Check if consecutive frames across the film are frozen/unchanged
+    frozen_pairs = 0
+    for i in range(1, len(imgs)):
+        prev_arr = imgs[i - 1][2]
+        curr_arr = imgs[i][2]
+        if prev_arr.shape == curr_arr.shape:
+            mae = float(np.mean(np.abs(curr_arr - prev_arr)))
+            if mae < 0.9:
+                frozen_pairs += 1
+    if len(imgs) >= 4 and frozen_pairs >= len(imgs) - 2:
+        issues.append(f"Animation appears nearly static across {frozen_pairs}/{len(imgs) - 1} sampled intervals.")
+
+    if not imgs:
+        return None, issues
+
+    # Tile into compact 3x2 contact sheet (<140 KB JPEG)
+    cols = 3
+    rows = (len(imgs) + cols - 1) // cols
+    sample_w, sample_h = imgs[0][1].size
+    tile_w = 420
+    tile_h = max(180, int(round(tile_w * (sample_h / max(1, sample_w)))))
+    pad = 8
+    sheet = Image.new("RGB", (cols * tile_w + (cols + 1) * pad, rows * tile_h + (rows + 1) * pad), (18, 20, 24))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (ts, im, _) in enumerate(imgs):
+        r_idx = idx // cols
+        c_idx = idx % cols
+        x0 = pad + c_idx * (tile_w + pad)
+        y0 = pad + r_idx * (tile_h + pad)
+        thumb = im.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        sheet.paste(thumb, (x0, y0))
+        label = f"#{idx + 1} t={ts:.1f}s"
+        draw.rectangle([x0 + 6, y0 + 6, x0 + 6 + len(label) * 7 + 12, y0 + 24], fill=(0, 0, 0))
+        draw.text((x0 + 12, y0 + 9), label, fill=(255, 255, 255))
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=78, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", issues
+
+
 def run_cmd(cmd: list[str], cwd: Path, timeout: int = 900) -> tuple[int, str]:
     proc = subprocess.run(
         cmd,
@@ -611,6 +706,60 @@ def run_cmd(cmd: list[str], cwd: Path, timeout: int = 900) -> tuple[int, str]:
         timeout=timeout,
     )
     return proc.returncode, proc.stdout
+
+
+def run_cmd_with_heartbeat(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int,
+    reporter: LiveReporter,
+    total_frames: int,
+    start_pct: int = 68,
+    end_pct: int = 83,
+) -> tuple[int, str]:
+    """Runs long-running render commands (e.g. 20-min video.mjs) while streaming live progress heartbeats."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    output_lines: list[str] = []
+    t_start = time.time()
+    last_hb = t_start
+    last_frame_seen = 0
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        output_lines.append(line)
+        m = re.search(r"(\d+)\s*/\s*(\d+)", line)
+        if m:
+            try:
+                cur_f = int(m.group(1))
+                tot_f = max(1, int(m.group(2)))
+                if cur_f > last_frame_seen:
+                    last_frame_seen = cur_f
+                    total_frames = tot_f
+            except Exception:
+                pass
+        now = time.time()
+        if now - t_start > timeout:
+            proc.kill()
+            raise RuntimeError(f"Command exceeded timeout ({timeout}s): {' '.join(cmd[:4])}")
+        if (now - last_hb) >= 25:
+            last_hb = now
+            frac = min(0.96, last_frame_seen / max(1, total_frames)) if last_frame_seen > 0 else min(0.9, (now - t_start) / max(30, total_frames / 30.0))
+            pct = int(start_pct + (end_pct - start_pct) * frac)
+            frame_note = f"{last_frame_seen}/{total_frames} frames" if last_frame_seen > 0 else f"{int(now - t_start)}s elapsed"
+            reporter.push(
+                status="rendering",
+                progress=pct,
+                current_stage=f"Capturing frames ({frame_note})",
+                log_message=f"Headless Chromium render active ({frame_note})...",
+            )
+    proc.wait(timeout=60)
+    return proc.returncode, "".join(output_lines[-200:])
 
 
 def upload_to_huggingface(mp4_path: Path, poster_path: Path | None, job_id: str, slug: str, reporter: LiveReporter) -> dict[str, Any]:
@@ -781,7 +930,7 @@ def main():
                     base_url=base_url,
                     api_key=api_key,
                     model_id=model_id,
-                    max_tokens=8192,
+                    max_tokens=16384,
                     temperature=0.6,
                     reporter=reporter,
                     phase_label="Hermes Script Planner",
@@ -984,6 +1133,7 @@ if (window.KIE_URLS.length > 0) {{
             write_host_index_html([])
             reporter.set_step("compose", "done", f"Resumed verified film.js ({len(saved_film_js)} bytes)")
             reporter.set_step("verify", "done", "Verified film.js restored from checkpoint")
+            reporter.set_step("review", "done", "Visual review already passed in checkpoint")
             reporter.push(
                 status="building",
                 progress=54,
@@ -1093,20 +1243,160 @@ if (window.KIE_URLS.length > 0) {{
             else:
                 reporter.push(log_level="success", log_message="All verification stills passed cleanly with zero page errors.")
 
-            verified_js_text = (project_dir / "film.js").read_text(encoding="utf-8") if (project_dir / "film.js").exists() else ""
             reporter.set_step("verify", "done", "Stills passed zero-error check")
+
+            # STEP 5b: Official Lemo-Opuscar Visual Consistency & Correctness Review (DIRECTOR.md §5, §10, §11)
+            reporter.set_step("review", "in_progress", "Rendering 6-frame contact sheet & auditing visual consistency")
+            reporter.push(
+                status="building",
+                progress=53,
+                current_stage="Reviewing rendered frames for visual consistency & layout",
+                log_message="Running Lemo-Opuscar Director review: rendering 6-frame contact sheet & checking palette, legibility, and motion...",
+            )
+            review_dir = project_dir / "out" / "review_stills"
+            review_ts = [
+                round(min(0.8, duration_sec * 0.08), 2),
+                round(duration_sec * 0.20, 2),
+                round(duration_sec * 0.40, 2),
+                round(duration_sec * 0.60, 2),
+                round(duration_sec * 0.80, 2),
+                round(max(1.0, duration_sec - 1.0), 2),
+            ]
+            rc_rev, _ = run_cmd(
+                [
+                    "node",
+                    "core/render/still.mjs",
+                    str(project_dir),
+                    *[str(x) for x in review_ts],
+                    "--out",
+                    str(review_dir),
+                    "--prefix",
+                    "rev_",
+                    "--size",
+                    size_flag,
+                ],
+                cwd=LEMO_HOME,
+                timeout=300,
+            )
+            review_paths = [review_dir / f"rev_{x}.jpg" for x in review_ts]
+            sheet_url, pixel_issues = build_contact_sheet_and_pixel_audit(review_paths, review_ts)
+            vision_issues: list[str] = []
+            review_score: int | None = None
+
+            if rc_rev == 0 and sheet_url and sanitize_api_key(api_key):
+                try:
+                    rev_raw = call_openai_compatible(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model_id=model_id,
+                        max_tokens=2048,
+                        temperature=0.2,
+                        reporter=reporter,
+                        phase_label="Hermes Visual Reviewer",
+                        image_data_url=sheet_url,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are the Lemo-Opuscar Visual Director auditing a 6-frame contact sheet (DIRECTOR.md §5, §10, §11). "
+                                    "Inspect the image for: (1) blank/solid/broken frames, (2) faithful style/palette match to STYLE.md, "
+                                    "(3) clear readable text with zero subtitle/subject overlap, (4) subject scale & framing (not clipped or tiny), "
+                                    "(5) visual consistency & story progression across all 6 tiles. "
+                                    'Return ONLY compact JSON: {"passed": boolean, "score": 1-10, "issues": [string]}. '
+                                    "Set passed=false ONLY for real visual defects that materially hurt quality."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"STYLE: {style_name} ({style_slug}) · TITLE: {resolved_title} · SIZE: {size_flag}\n"
+                                    f"STYLE.md EXCERPT:\n{style_md[:1200]}\n"
+                                    f"AUTOMATED PIXEL CHECKS: {json.dumps(pixel_issues)}\n"
+                                    "Audit this 6-frame contact sheet and return JSON."
+                                ),
+                            },
+                        ],
+                    )
+                    rev_obj = extract_json_block(rev_raw)
+                    review_score = int(rev_obj.get("score")) if rev_obj.get("score") is not None else None
+                    if not bool(rev_obj.get("passed", True)):
+                        raw_iss = rev_obj.get("issues") or []
+                        vision_issues = [str(i).strip() for i in raw_iss if str(i).strip()][:5]
+                    reporter.push(
+                        log_level="success" if not vision_issues else "warn",
+                        log_message=(
+                            f"Visual Director review score: {review_score or '-'}/10 — "
+                            + ("passed consistency & correctness check!" if not vision_issues else f"found {len(vision_issues)} visual issue(s) to polish.")
+                        ),
+                    )
+                except Exception as exc:
+                    reporter.push(
+                        log_message=f"Multimodal visual audit skipped ({str(exc)[:140]}); using automated pixel & motion check.",
+                    )
+
+            all_review_issues = pixel_issues + vision_issues
+            if all_review_issues and sanitize_api_key(api_key) and (project_dir / "film.js").exists():
+                reporter.push(
+                    log_level="warn",
+                    log_message=f"Applying 1 Lemo-Opuscar polish pass to fix {len(all_review_issues)} visual issue(s): {'; '.join(all_review_issues)[:240]}",
+                )
+                prev_js = (project_dir / "film.js").read_text(encoding="utf-8")
+                try:
+                    polish_resp = call_openai_compatible(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model_id=model_id,
+                        max_tokens=16384,
+                        temperature=0.25,
+                        reporter=reporter,
+                        phase_label="Hermes Visual Polish",
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are the Hermes Code-Film Engineer performing the Lemo-Opuscar DIRECTOR.md §11 single fix round. "
+                                    "Fix every listed visual/consistency issue in `film.js` while keeping `window.render = function(t, ctx, W, H, DUR)` "
+                                    "100% deterministic, syntactically valid, and faithful to STYLE.md. Return ONLY the complete fixed JS inside ```js ... ```."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"VISUAL ISSUES TO FIX:\n- " + "\n- ".join(all_review_issues) + "\n\n"
+                                    f"CURRENT film.js:\n{prev_js[:18000]}"
+                                ),
+                            },
+                        ],
+                    )
+                    polished_js = extract_code_block(polish_resp, "js")
+                    if "render" in polished_js and ("function" in polished_js or "=>" in polished_js):
+                        (project_dir / "film.js").write_text(polished_js, encoding="utf-8")
+                        rc_p, out_p = verify_film_once()
+                        if rc_p == 0:
+                            reporter.push(log_level="success", log_message="Visual polish round passed zero-error still verification!")
+                        else:
+                            (project_dir / "film.js").write_text(prev_js, encoding="utf-8")
+                            reporter.push(log_level="warn", log_message=f"Polish pass had a JS error ({out_p[-160:].strip()}); kept verified film.js.")
+                except Exception as exc:
+                    (project_dir / "film.js").write_text(prev_js, encoding="utf-8")
+                    reporter.push(log_level="warn", log_message=f"Visual polish pass skipped ({str(exc)[:140]}); kept verified film.js.")
+
+            review_summary = f"Score {review_score}/10" if review_score else ("Polished & verified" if all_review_issues else "6-frame check passed")
+            reporter.set_step("review", "done", review_summary)
+
+            verified_js_text = (project_dir / "film.js").read_text(encoding="utf-8") if (project_dir / "film.js").exists() else ""
             if verified_js_text and len(verified_js_text) < 200000:
                 reporter.push(
                     status="building",
-                    progress=55,
-                    current_stage="Verified film.js checkpoint saved",
+                    progress=56,
+                    current_stage="Reviewed & verified film.js checkpoint saved",
                     extra={
                         "checkpointStage": "film_verified",
                         "checkpointFilmJs": verified_js_text,
                     },
                 )
 
-        # Optional Kie.ai media generation — ONLY runs after Hermes planning, authoring, and verification all succeeded!
+        # Optional Kie.ai media generation — ONLY runs after Hermes planning, authoring, verification & visual review all succeeded!
         if kie_enabled:
             kie_assets: list[str] = []
             if saved_kie_urls:
@@ -1135,7 +1425,7 @@ if (window.KIE_URLS.length > 0) {{
                 rc_k, out_k = run_cmd(
                     ["node", "core/render/still.mjs", str(project_dir), str(mid_t), "--size", size_flag],
                     cwd=LEMO_HOME,
-                    timeout=120,
+                    timeout=180,
                 )
                 if rc_k != 0:
                     reporter.push(
@@ -1151,8 +1441,9 @@ if (window.KIE_URLS.length > 0) {{
                 poster_path = cand
                 break
 
-        # STEP 6: Synthesize audio soundtrack (or clean silent track for Visual Only mode)
+        # STEP 6: Synthesize audio soundtrack (or clean silent track for Visual Only mode — chunked for 20-min safety!)
         voice_mode = (job.get("voiceMode") or "auto").strip()
+        audio_timeout = max(300, int(duration_sec))
         reporter.set_step("audio", "in_progress", "Creating silent audio track" if voice_mode == "silent" else "Generating synchronized procedural soundtrack")
         reporter.push(
             status="rendering",
@@ -1165,25 +1456,28 @@ if (window.KIE_URLS.length > 0) {{
             rc_a, out_a = run_cmd(
                 ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", str(duration_sec), str(project_dir / "out/mix.wav")],
                 cwd=LEMO_HOME,
-                timeout=60,
+                timeout=audio_timeout,
             )
         else:
-            rc_a, out_a = run_cmd([str(LEMO_HOME / ".venv/bin/python"), str(project_dir / "mix.py")], cwd=LEMO_HOME, timeout=180)
+            rc_a, out_a = run_cmd([str(LEMO_HOME / ".venv/bin/python"), str(project_dir / "mix.py")], cwd=LEMO_HOME, timeout=audio_timeout)
         if rc_a != 0:
             raise RuntimeError(f"Audio synthesis failed: {out_a[-300:]}")
         reporter.set_step("audio", "done", "Silent track ready" if voice_mode == "silent" else "mix.wav ready")
 
-        # STEP 7: Render full frame sequence + mux with Lemo-Opuscar
-        reporter.set_step("render", "in_progress", f"Rendering {size_flag} @ {fps}fps")
+        # STEP 7: Render full frame sequence + mux with Lemo-Opuscar (4 parallel workers + dynamic 20m timeouts + live heartbeats)
+        total_frames = max(1, int(round(duration_sec * fps)))
+        render_timeout = max(1800, min(10800, int(duration_sec * 8)))
+        mux_timeout = max(900, min(3600, int(duration_sec * 2)))
+        reporter.set_step("render", "in_progress", f"Rendering {size_flag} @ {fps}fps ({total_frames} frames)")
         reporter.push(
             status="rendering",
             progress=68,
-            current_stage=f"Capturing frames ({size_flag} @ {fps}fps)",
-            log_message=f"Starting Lemo-Opuscar headless Chromium capture ({duration_sec:.0f}s @ {fps}fps, {size_flag})...",
+            current_stage=f"Capturing {total_frames} frames ({size_flag} @ {fps}fps)",
+            log_message=f"Starting Lemo-Opuscar 4-worker headless Chromium capture ({duration_sec:.0f}s · {total_frames} frames @ {fps}fps, {size_flag})...",
         )
 
         video_raw = project_dir / "out" / "video.mp4"
-        rc_v, out_v = run_cmd(
+        rc_v, out_v = run_cmd_with_heartbeat(
             [
                 "node",
                 "core/render/video.mjs",
@@ -1193,12 +1487,16 @@ if (window.KIE_URLS.length > 0) {{
                 "--size",
                 size_flag,
                 "--workers",
-                "2",
+                "4",
                 "--out",
                 str(video_raw),
             ],
             cwd=LEMO_HOME,
-            timeout=900,
+            timeout=render_timeout,
+            reporter=reporter,
+            total_frames=total_frames,
+            start_pct=68,
+            end_pct=83,
         )
         if rc_v != 0 or not video_raw.exists():
             raise RuntimeError(f"Lemo-Opuscar video.mjs failed: {out_v[-500:]}")
@@ -1214,7 +1512,7 @@ if (window.KIE_URLS.length > 0) {{
         rc_m, out_m = run_cmd(
             ["sh", "core/render/mux.sh", str(video_raw), str(project_dir / "out/mix.wav"), str(final_mp4), str(fps), "1"],
             cwd=LEMO_HOME,
-            timeout=300,
+            timeout=mux_timeout,
         )
         if rc_m != 0 or not final_mp4.exists() or final_mp4.stat().st_size == 0:
             reporter.push(
@@ -1247,7 +1545,7 @@ if (window.KIE_URLS.length > 0) {{
                     str(final_mp4),
                 ],
                 cwd=LEMO_HOME,
-                timeout=300,
+                timeout=mux_timeout,
             )
             if rc_fb != 0 or not final_mp4.exists():
                 raise RuntimeError(f"FFmpeg fallback mux failed: {out_fb[-400:]}")

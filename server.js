@@ -146,7 +146,8 @@ function initialPlanSteps(dispatchMode) {
     { id: 'skill', label: 'Load Lemo-Opuscar Style Guide & Rules', status: 'pending', detail: '', updatedAt: ts },
     { id: 'script', label: 'Plan Title, Script & Shot Timeline', status: 'pending', detail: '', updatedAt: ts },
     { id: 'compose', label: 'Hermes Agent: Author Deterministic Film Code', status: 'pending', detail: '', updatedAt: ts },
-    { id: 'verify', label: 'Render Style Stills & Self-Check Frames', status: 'pending', detail: '', updatedAt: ts },
+    { id: 'verify', label: 'Syntax Check & Render Key Stills', status: 'pending', detail: '', updatedAt: ts },
+    { id: 'review', label: 'Visual Consistency & Correctness Review', status: 'pending', detail: '', updatedAt: ts },
     { id: 'audio', label: 'Synthesize Soundtrack & Cues', status: 'pending', detail: '', updatedAt: ts },
     { id: 'render', label: 'Capture Frames & Master Audio (-14 LUFS)', status: 'pending', detail: '', updatedAt: ts },
     { id: 'upload', label: 'Upload Final MP4 & Poster to Hugging Face', status: 'pending', detail: '', updatedAt: ts },
@@ -666,8 +667,8 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
       ? body.mode
       : 'ai_auto';
     const inputTitle = String(body.inputTitle || '').trim().slice(0, 240);
-    const inputScript = String(body.inputScript || '').trim().slice(0, 20000);
-    const inputPrompt = String(body.inputPrompt || '').trim().slice(0, 2000);
+    const inputScript = String(body.inputScript || '').trim().slice(0, 45000);
+    const inputPrompt = String(body.inputPrompt || '').trim().slice(0, 4000);
 
     if (mode === 'title_only' && !inputTitle) {
       return res.status(400).json({ error: 'Please enter a video title for Title Only mode.' });
@@ -679,10 +680,11 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
     const styleSlug = String(body.styleSlug || 'stick-explainer').trim().slice(0, 64);
     const styleName = String(body.styleName || 'Stick-figure Explainer').trim().slice(0, 120);
     const styleCategory = String(body.styleCategory || 'Sketch & Board').trim().slice(0, 80);
+    const styleNeedsImageGen = Boolean(body.styleNeedsImageGen);
     const aspectRatio = ['16:9', '9:16', '1:1', '4:5'].includes(body.aspectRatio)
       ? body.aspectRatio
       : '16:9';
-    const durationSec = Math.max(10, Math.min(180, Number(body.durationSec) || 30));
+    const durationSec = Math.max(10, Math.min(1200, Number(body.durationSec) || 30));
     const quality = ['720p24', '1080p24', '1080p30', '1080p60'].includes(body.quality)
       ? body.quality
       : '1080p24';
@@ -706,7 +708,14 @@ app.post('/api/jobs/run', verifyUser, async (req, res) => {
     const kieApiKey = rawKieApiKey || accountCreds.kieApiKey;
     const apiKey = resolveProviderApiKey(baseUrl, rawApiKey, accountCreds);
     const githubToken = rawGithubToken || accountCreds.githubToken;
-    const kieEnabled = Boolean(body.kieEnabled && kieApiKey);
+    const kieImageMode = ['required_only', 'always', 'off'].includes(body.kieImageMode)
+      ? body.kieImageMode
+      : 'required_only';
+    const kieEnabled = Boolean(
+      body.kieEnabled &&
+        kieApiKey &&
+        (kieImageMode === 'always' || (kieImageMode === 'required_only' && styleNeedsImageGen))
+    );
     const kieModelId = String(body.kieModelId || '').trim().slice(0, 140);
     const kieModelPrice = String(body.kieModelPrice || '').trim().slice(0, 64);
 

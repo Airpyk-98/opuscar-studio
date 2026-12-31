@@ -66,6 +66,7 @@ const DEFAULT_SETTINGS: UserStudioSettings = {
   kieSelectedModel: getLowestPriceKieModel('image').id,
   kieAutoLowestPrice: true,
   kieModality: 'image',
+  kieImageMode: 'required_only',
   defaultAspectRatio: '16:9',
   defaultDurationSec: 30,
   defaultQuality: '1080p24',
@@ -86,7 +87,14 @@ const QUALITY_OPTIONS: { id: VideoQuality; title: string; sub: string }[] = [
   { id: '1080p60', title: 'Cinema 1080p', sub: '60 fps · Ultra fluid' },
 ];
 
-const DURATION_CHIPS = [15, 30, 45, 60, 90, 120];
+const DURATION_CHIPS = [30, 60, 120, 300, 600, 900, 1200];
+
+function formatDuration(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
@@ -304,6 +312,7 @@ export function App() {
           styleSlug: selectedStyle.slug,
           styleName: selectedStyle.name,
           styleCategory: selectedStyle.category,
+          styleNeedsImageGen: selectedStyle.needsImageGen,
           aspectRatio,
           durationSec,
           quality,
@@ -312,7 +321,13 @@ export function App() {
           baseUrl: settings.baseUrl,
           modelId: settings.modelId,
           apiKey: apiKey.trim(),
-          kieEnabled: Boolean(hasAnyKieKey && activeKieModel),
+          kieImageMode: settings.kieImageMode || 'required_only',
+          kieEnabled: Boolean(
+            hasAnyKieKey &&
+              activeKieModel &&
+              ((settings.kieImageMode || 'required_only') === 'always' ||
+                ((settings.kieImageMode || 'required_only') === 'required_only' && selectedStyle.needsImageGen))
+          ),
           kieApiKey: kieApiKey.trim(),
           kieModelId: activeKieModel?.id || '',
           kieModelPrice: activeKieModel?.priceLabel || '',
@@ -372,6 +387,7 @@ export function App() {
       kieSelectedModel: activeKieModel?.id || settings.kieSelectedModel,
       kieAutoLowestPrice: settings.kieAutoLowestPrice,
       kieModality: settings.kieModality,
+      kieImageMode: settings.kieImageMode || 'required_only',
       defaultAspectRatio: aspectRatio,
       defaultDurationSec: durationSec,
       defaultQuality: quality,
@@ -928,9 +944,13 @@ export function App() {
                           {st.swatches.map((hex, idx) => (
                             <span key={idx} className="swatch-dot" style={{ background: hex }} />
                           ))}
-                          {st.needsImageGen && (
+                          {st.needsImageGen ? (
                             <span style={{ marginLeft: 'auto', fontSize: 10.5, fontWeight: 700, color: 'var(--orange)' }}>
                               ✦ Kie.ai
+                            </span>
+                          ) : (
+                            <span style={{ marginLeft: 'auto', fontSize: 10, fontWeight: 600, color: 'var(--green)' }}>
+                              Pure Code
                             </span>
                           )}
                         </div>
@@ -954,7 +974,7 @@ export function App() {
                     3. Output Presets
                   </span>
                   <span>
-                    {aspectRatio} · {durationSec}s
+                    {aspectRatio} · {formatDuration(durationSec)}
                   </span>
                 </div>
 
@@ -979,9 +999,9 @@ export function App() {
 
                   <div className="field-group">
                     <label className="field-label" htmlFor="duration-slider">
-                      Video Duration
+                      Video Duration (Up to 20 min)
                       <span className="field-hint" style={{ color: 'var(--blue)', fontWeight: 700 }}>
-                        {durationSec} seconds
+                        {formatDuration(durationSec)} ({durationSec}s)
                       </span>
                     </label>
                     <div className="duration-chips">
@@ -992,7 +1012,7 @@ export function App() {
                           className={`chip-btn ${durationSec === sec ? 'active' : ''}`}
                           onClick={() => setDurationSec(sec)}
                         >
-                          {sec}s
+                          {formatDuration(sec)}
                         </button>
                       ))}
                     </div>
@@ -1001,8 +1021,8 @@ export function App() {
                       className="ios-range"
                       type="range"
                       min={10}
-                      max={180}
-                      step={5}
+                      max={1200}
+                      step={10}
                       value={durationSec}
                       onChange={(e) => setDurationSec(Number(e.target.value))}
                     />
@@ -1044,6 +1064,38 @@ export function App() {
                       </button>
                     </div>
                   </div>
+
+                  {hasAnyKieKey && (
+                    <div className="field-group">
+                      <div className="field-label">
+                        <span>Kie.ai Image Assets</span>
+                        <span className="field-hint">96/99 styles are Pure Code (no images needed)</span>
+                      </div>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={`seg-btn ${(settings.kieImageMode || 'required_only') === 'required_only' ? 'active' : ''}`}
+                          onClick={() => handleChangeSettings({ ...settings, kieImageMode: 'required_only' })}
+                        >
+                          Only ✦ Styles
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${settings.kieImageMode === 'always' ? 'active' : ''}`}
+                          onClick={() => handleChangeSettings({ ...settings, kieImageMode: 'always' })}
+                        >
+                          All Styles
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${settings.kieImageMode === 'off' ? 'active' : ''}`}
+                          onClick={() => handleChangeSettings({ ...settings, kieImageMode: 'off' })}
+                        >
+                          Off
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </section>
 
@@ -1166,8 +1218,21 @@ export function App() {
                   </div>
                   <div className="engine-row">
                     <span>Kie.ai Media</span>
-                    <strong style={{ color: activeKieModel ? 'var(--green)' : 'var(--ink-tertiary)' }}>
-                      {activeKieModel ? `${activeKieModel.name} (${activeKieModel.priceLabel})` : 'Off'}
+                    <strong
+                      style={{
+                        color:
+                          activeKieModel &&
+                          ((settings.kieImageMode || 'required_only') === 'always' ||
+                            ((settings.kieImageMode || 'required_only') === 'required_only' && selectedStyle.needsImageGen))
+                            ? 'var(--green)'
+                            : 'var(--ink-tertiary)',
+                      }}
+                    >
+                      {!activeKieModel || settings.kieImageMode === 'off'
+                        ? 'Off'
+                        : (settings.kieImageMode || 'required_only') === 'required_only' && !selectedStyle.needsImageGen
+                        ? 'Skipped (Pure-Code Style · Fast)'
+                        : `${activeKieModel.name} (${activeKieModel.priceLabel})`}
                     </strong>
                   </div>
                 </div>

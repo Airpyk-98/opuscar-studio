@@ -83,6 +83,7 @@ export interface UserStudioSettings {
   kieSelectedModel: string;
   kieAutoLowestPrice: boolean;
   kieModality: 'image' | 'video' | 'audio' | 'all';
+  kieImageMode?: 'required_only' | 'always' | 'off';
   defaultAspectRatio: AspectRatio;
   defaultDurationSec: number;
   defaultQuality: VideoQuality;
